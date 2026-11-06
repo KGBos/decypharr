@@ -302,6 +302,11 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 
 	dbT, err := client.CheckStatus(debridTorrent)
 	if err != nil {
+		if !customerror.IsTerminalTorrentError(err) && !errors.Is(err, customerror.TorrentNotFoundError) {
+			// The check failed, not the torrent. The next tick polls it again.
+			m.logger.Warn().Err(err).Str("name", entry.Name).Msg("Status check failed, retrying on next tick")
+			return
+		}
 		if dbT != nil {
 			applyDebridTorrentToEntry(entry, dbT)
 		}
@@ -315,6 +320,15 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		log.Msg("Error checking status")
 		entry.MarkAsError(err)
 		_ = m.queue.Update(entry)
+
+		// A torrent kept after a failed post-submit check can turn out uncached.
+		// Free its provider slot. Torrents that failed on the provider stay there
+		// for inspection.
+		if errors.Is(err, customerror.TorrentNotCachedError) && dbT != nil && dbT.Id != "" {
+			go func(id string) {
+				_ = client.DeleteTorrent(id)
+			}(dbT.Id)
+		}
 		return
 	}
 
@@ -548,6 +562,15 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			m.hearsay.RecordAdd(decision, false)
 		}
 		if err != nil && torrent != nil && torrent.Id != "" {
+			if !customerror.IsTerminalTorrentError(err) {
+				// The provider accepted the torrent, so it stays there. The
+				// queue finds its real state on the next tick.
+				_logger.Warn().Err(err).Str("id", torrent.Id).Msg("Status check failed after submit, keeping torrent")
+				m.hearsay.DiscardAdd(decision)
+				torrent.Debrid = db.Config().Name
+				torrent.Status = debridTypes.TorrentStatusDownloading
+				return torrent, nil
+			}
 			// Delete the torrent if it was not downloaded
 			go func(id string) {
 				_ = db.DeleteTorrent(id)

@@ -794,7 +794,7 @@ func torboxTorrentError(data *torboxInfo) error {
 		hash = "unknown"
 	}
 
-	return fmt.Errorf("torbox torrent id %d hash %s state %q: %s", data.Id, hash, state, reason)
+	return fmt.Errorf("torbox torrent id %d hash %s state %q: %s: %w", data.Id, hash, state, reason, customerror.TorrentFailedError)
 }
 
 func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
@@ -1046,12 +1046,15 @@ func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torre
 		return nil, err
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, customerror.TorrentNotFoundError
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 	}
 	data := res.Data
 	if data == nil {
-		return nil, fmt.Errorf("error getting torrent")
+		return nil, customerror.TorrentNotFoundError
 	}
 	name := data.Name
 
