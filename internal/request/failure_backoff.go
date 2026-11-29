@@ -39,14 +39,7 @@ func (b *Throttle) UseFailureBackoff(match func(*http.Request) bool, maxPause ti
 // or returns the context error if the caller gives up first.
 func (b *Throttle) waitFailureBackoff(ctx context.Context, req *http.Request) error {
 	for {
-		b.mu.Lock()
-		f := b.failure
-		if f == nil || !f.match(req) {
-			b.mu.Unlock()
-			return nil
-		}
-		wait := f.until.Sub(b.now())
-		b.mu.Unlock()
+		wait := b.failurePause(req)
 		if wait <= 0 {
 			return nil
 		}
@@ -54,6 +47,17 @@ func (b *Throttle) waitFailureBackoff(ctx context.Context, req *http.Request) er
 			return err
 		}
 	}
+}
+
+// failurePause returns how long a matching request must still wait, or zero.
+func (b *Throttle) failurePause(req *http.Request) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f := b.failure
+	if f == nil || !f.match(req) {
+		return 0
+	}
+	return f.until.Sub(b.now())
 }
 
 // observeFailure records a matching response: 5xx extends the pause, 2xx/3xx

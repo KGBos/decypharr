@@ -468,10 +468,18 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := gate(); err != nil {
 		return nil, err
 	}
-	if err := t.throttle.waitFailureBackoff(ctx, req); err != nil {
-		return nil, err
+	for {
+		if err := t.throttle.waitFailureBackoff(ctx, req); err != nil {
+			return nil, err
+		}
+		t.throttle.wireMu.Lock()
+		// A 5xx observed while this request queued for the wire starts a pause
+		// it must honor too: recheck under the lock and wait outside it.
+		if t.throttle.failurePause(req) <= 0 {
+			break
+		}
+		t.throttle.wireMu.Unlock()
 	}
-	t.throttle.wireMu.Lock()
 	defer t.throttle.wireMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err

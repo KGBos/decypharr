@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -129,5 +130,58 @@ func TestFailureBackoffGivesUpWithCallerContext(t *testing.T) {
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("wire calls=%d, want the paused call to make none", calls.Load())
+	}
+}
+
+// A request already queued for the wire when another request's 5xx starts the
+// pause must still honor that pause instead of sending as soon as the lock is
+// free (review on #30).
+func TestFailureBackoffHoldsRequestQueuedWhen5xxArrives(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	b := NewThrottle(3, time.Minute, 5*time.Minute, zerolog.Nop())
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	clock.install(b)
+	prechecked := make(chan struct{})
+	var once sync.Once
+	b.UseFailureBackoff(func(*http.Request) bool {
+		once.Do(func() { close(prechecked) })
+		return true
+	}, time.Minute)
+	c := New(WithThrottle(b), WithMaxRetries(0))
+
+	// Stand in for request A on the wire: hold the wire lock, let B pass the
+	// pre-lock backoff check (no pause yet), then record A's 500 and release.
+	b.wireMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		resp, err := c.Get(server.URL)
+		if err == nil {
+			resp.Body.Close()
+		}
+		done <- err
+	}()
+	<-prechecked
+	b.observeFailure(httptest.NewRequest(http.MethodGet, server.URL, nil), &http.Response{StatusCode: http.StatusInternalServerError})
+	b.wireMu.Unlock()
+
+	if err := <-done; err != nil {
+		t.Fatalf("queued request: %v", err)
+	}
+	var waited time.Duration
+	for _, d := range clock.slept {
+		waited += d
+	}
+	if waited < 500*time.Millisecond {
+		t.Fatalf("queued request waited %s; it sent without honoring the pause", waited)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("wire calls=%d, want 1", calls.Load())
 	}
 }
