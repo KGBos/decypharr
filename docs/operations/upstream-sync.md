@@ -35,3 +35,9 @@ On macOS with the repository-supported Go 1.26.5:
 Regression coverage includes matching/nonmatching create arrays, stale completion flags, refreshed queued files, expired CDN links, transient failures, long and deadline-less 429s, shared admission, cancellation, slow streams, cache-warm limits, and delayed mount ownership cleanup.
 
 The Linux Validate job runs the full suite, targeted race tests, vet, both binary builds and isolated FUSE lifecycle acceptance when `/dev/fuse` exists. A skipped real-FUSE test is a limitation, not live mount acceptance. No production action or deployment is included. No formal reviewer approval is claimed while the PR is draft.
+
+## Fork slimming, November 2026
+
+Removed the fork's TorBox submission mediator and the shared `/requestdl` budget with priority lanes (playback, background, probe), including the ffprobe probe-lane tagging from #27. The 429 throttle, circuit breaker, gate journal and negative cache stay. Upstream now dedupes queue imports (#440) and resolves CDN links once, which removes most of the traffic both layers were built to shape. The stable mtime fallback from #27 stays.
+
+Config keys these features read are now ignored: `requestdl_budget`, `requestdl_ramp_seconds`, `requestdl_freeze_max`, `torbox_submission_enabled`, `torbox_cached_check_rate`, `torbox_uncached_create_rate`, `torbox_max_queue_depth`, `torbox_mediator_ramp_seconds`, `torbox_queue_journal_path`. Unknown keys still load.

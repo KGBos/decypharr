@@ -40,7 +40,7 @@ var planSlots = map[string]int{
 }
 
 // A manager reload may construct a second TorBox client while old workers are
-// still alive. Keep their gate (and requestdl budget) shared for the process
+// still alive. Keep their gate shared for the process
 // lifetime so a new client cannot forget an active provider ban.
 var sharedThrottle = struct {
 	sync.Mutex
@@ -51,11 +51,6 @@ var sharedNegativeCache = struct {
 	sync.Mutex
 	byProvider map[throttleKey]*NegativeCache
 }{byProvider: make(map[throttleKey]*NegativeCache)}
-
-var sharedMediator = struct {
-	sync.Mutex
-	byProvider map[throttleKey]*SubmissionMediator
-}{byProvider: make(map[throttleKey]*SubmissionMediator)}
 
 type throttleKey struct {
 	configPath string
@@ -71,7 +66,6 @@ type Torbox struct {
 	submitClient          *request.Client
 	throttle              *request.Throttle
 	negativeCache         *NegativeCache
-	mediator              *SubmissionMediator
 	logger                zerolog.Logger
 	Profile               *types.Profile
 	config                config.Debrid
@@ -100,8 +94,6 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	defer sharedThrottle.Unlock()
 	sharedNegativeCache.Lock()
 	defer sharedNegativeCache.Unlock()
-	sharedMediator.Lock()
-	defer sharedMediator.Unlock()
 
 	headers := map[string]string{
 		"Authorization": fmt.Sprintf("Bearer %s", dc.APIKey),
@@ -128,15 +120,6 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	if !negExisting {
 		negCache = NewNegativeCache(negTTL, negMax)
 		sharedNegativeCache.byProvider[key] = negCache
-	}
-
-	mediator, medExisting := sharedMediator.byProvider[key]
-	if !medExisting {
-		mediator, err = NewSubmissionMediator(nil, dc, negCache, _log)
-		if err != nil {
-			return nil, err
-		}
-		sharedMediator.byProvider[key] = mediator
 	}
 
 	// TorBox enforces a hard cap of 300 req/min per API key, applied
@@ -190,19 +173,9 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		submitClient:          newClient(submitRL),
 		throttle:              throttle,
 		negativeCache:         negCache,
-		mediator:              mediator,
 		logger:                _log,
 	}
-	mediator.tb = tb
-
-	// One shared /requestdl budget per configured provider, used by every
-	// client and worker (API client, download accounts, streaming reads). The
-	// matcher keys on this provider's host and exact endpoint path so lookalike
-	// paths, redirect hops to the CDN, and unrelated API calls never consume
-	// the budget.
 	if !existing {
-		limiter := requestdlOptions(dc, backoffMax, _log)
-		throttle.UseRequestdl(limiter, requestdlMatcher(func() string { return tb.Host }))
 		// One ticker per provider gate, including across manager reloads.
 		throttle.StartCounterLogging(context.Background(), request.CounterLogInterval)
 		sharedThrottle.byProvider[key] = throttle
@@ -220,80 +193,6 @@ func onlyUsesKey(downloadKeys []string, apiKey string) bool {
 		}
 	}
 	return true
-}
-
-// requestdlMatcher reports whether a request targets this provider's
-// /requestdl endpoint. Scheme, host, and the full path must match exactly, so
-// a lookalike path (for example "/api/torrents/requestdlX") is not gated and
-// redirect hops to the CDN are never charged to the budget. The host is read
-// through a getter because tests point Host at a local server.
-func requestdlMatcher(host func() string) func(*http.Request) bool {
-	var mu sync.Mutex
-	var lastHost, wantScheme, wantHost, wantPath string
-	resolve := func() (string, string, string) {
-		mu.Lock()
-		defer mu.Unlock()
-		h := host()
-		if h != lastHost || wantPath == "" {
-			lastHost = h
-			if u, err := url.Parse(h); err == nil {
-				wantScheme, wantHost = u.Scheme, u.Host
-				wantPath = strings.TrimSuffix(u.Path, "/") + requestdlPath
-			} else {
-				wantScheme, wantHost, wantPath = "", "", ""
-			}
-		}
-		return wantScheme, wantHost, wantPath
-	}
-	return func(r *http.Request) bool {
-		scheme, matchHost, path := resolve()
-		if path == "" || r.URL == nil {
-			return false
-		}
-		return r.URL.Scheme == scheme && r.URL.Host == matchHost && r.URL.Path == path
-	}
-}
-
-// requestdlOptions parses the shared-budget settings, falling back to safe
-// defaults (with a warning) when a value is missing or invalid, so a typo can
-// never remove the limit.
-func requestdlOptions(dc config.Debrid, maxBackoff time.Duration, log zerolog.Logger) *request.RequestdlLimiter {
-	rate := request.DefaultRequestdlBudgetPerMinute
-	if dc.RequestdlBudget != "" {
-		if v, ok := utils.ParseRateValue(dc.RequestdlBudget); ok && v > 0 {
-			rate = v
-		} else {
-			log.Warn().Str("requestdl_budget", dc.RequestdlBudget).Msg("invalid requestdl_budget; using the default")
-		}
-	}
-	if rate > request.MaxRequestdlBudgetPerMinute {
-		log.Warn().Float64("requestdl_budget_per_minute", rate).Float64("max", request.MaxRequestdlBudgetPerMinute).Msg("requestdl_budget capped")
-		rate = request.MaxRequestdlBudgetPerMinute
-	}
-
-	rampSeconds := dc.RequestdlRampSeconds
-	if rampSeconds <= 0 || rampSeconds > 86400 {
-		if dc.RequestdlRampSeconds != 0 {
-			log.Warn().Int("requestdl_ramp_seconds", dc.RequestdlRampSeconds).Msg("invalid requestdl_ramp_seconds; using the default")
-		}
-		rampSeconds = request.DefaultRequestdlRampSeconds
-	}
-
-	freezeMax := request.DefaultRequestdlFreezeMax
-	if dc.RequestdlFreezeMax != "" {
-		if d, err := utils.ParseDuration(dc.RequestdlFreezeMax); err == nil && d > 0 && d <= 48*time.Hour {
-			freezeMax = d
-		} else {
-			log.Warn().Str("requestdl_freeze_max", dc.RequestdlFreezeMax).Msg("invalid requestdl_freeze_max; using the default")
-		}
-	}
-
-	return request.NewRequestdlLimiter(rate, time.Duration(rampSeconds)*time.Second, maxBackoff, freezeMax, log)
-}
-
-// RequestdlStats exposes the shared /requestdl budget for the local API.
-func (tb *Torbox) RequestdlStats() any {
-	return tb.throttle.RequestdlStats()
 }
 
 // RequestThrottle exposes the same provider gate to manager GET/HEAD reads.
@@ -473,21 +372,10 @@ func (tb *Torbox) doPostJSON(endpoint string, payload any, result any) (*http.Re
 }
 
 func (tb *Torbox) IsAvailable(hashes []string) (map[string]bool, error) {
-	if tb.mediator != nil && tb.mediator.IsEnabled() {
-		res, err := tb.mediator.CheckCached(context.Background(), hashes)
-		if err == nil {
-			return res, nil
-		}
-		return nil, err
-	}
 	return tb.executeCheckCached(context.Background(), hashes)
 }
 
 func (tb *Torbox) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
-	if tb.mediator != nil && tb.mediator.IsEnabled() {
-		return tb.mediator.Submit(context.Background(), torrent)
-	}
-
 	hash := torrent.InfoHash
 	if hash == "" && torrent.Magnet != nil {
 		hash = torrent.Magnet.InfoHash
@@ -1288,10 +1176,6 @@ func (tb *Torbox) DeleteLink(downloadLink types.DownloadLink) error {
 
 // SpeedTest measures API latency and download speed using cached links
 func (tb *Torbox) SpeedTest(ctx context.Context) types.SpeedTestResult {
-	// Speed probes are the lowest priority lane: they must never consume
-	// capacity a playback read needs, and they are suppressed entirely during
-	// a penalty window by the shared budget.
-	ctx = request.WithClass(ctx, request.ClassProbe)
 	result := types.SpeedTestResult{
 		Provider: tb.config.Name,
 		TestedAt: time.Now(),

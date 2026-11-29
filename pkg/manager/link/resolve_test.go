@@ -12,16 +12,14 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/request"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/providers/torbox"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 )
 
-// TestResolveFollowsRequestdlRedirectThroughBudget covers the /api/browse gate:
-// the requestdl call is made server-side by Decypharr (charged to the shared
-// budget) and the caller gets the final CDN URL instead of the requestdl URL.
-func TestResolveFollowsRequestdlRedirectThroughBudget(t *testing.T) {
+// TestResolveFollowsRequestdlRedirect covers the /api/browse gate:
+// the requestdl call is made server-side by Decypharr and the caller gets the final CDN URL instead of the requestdl URL.
+func TestResolveFollowsRequestdlRedirect(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
 	var requestdlCalls, cdnCalls atomic.Int64
 	var server *httptest.Server
@@ -42,7 +40,6 @@ func TestResolveFollowsRequestdlRedirectThroughBudget(t *testing.T) {
 		Provider:               "torbox",
 		APIKey:                 "test",
 		DownloadAPIKeys:        []string{"test"},
-		RequestdlBudget:        "12/minute",
 		TorboxBackoffMax:       "20ms",
 		TorboxBreakerThreshold: 1,
 		TorboxBreakerCooldown:  "20ms",
@@ -63,8 +60,7 @@ func TestResolveFollowsRequestdlRedirectThroughBudget(t *testing.T) {
 		DownloadLink: server.URL + "/api/torrents/requestdl?token=test",
 		Id:           "2",
 	}
-	ctx := request.WithClass(context.Background(), request.ClassPlayback)
-	got, err := service.Resolve(ctx, dl)
+	got, err := service.Resolve(context.Background(), dl)
 	if err != nil {
 		t.Fatalf("Resolve() error = %v", err)
 	}
@@ -73,10 +69,6 @@ func TestResolveFollowsRequestdlRedirectThroughBudget(t *testing.T) {
 	}
 	if requestdlCalls.Load() != 1 || cdnCalls.Load() < 1 {
 		t.Fatalf("wire calls requestdl=%d cdn=%d, want 1 requestdl", requestdlCalls.Load(), cdnCalls.Load())
-	}
-	stats := tb.RequestdlStats().(request.RequestdlStats)
-	if stats.RequestsPlayback != 1 {
-		t.Fatalf("resolve not charged to the playback lane: %+v", stats)
 	}
 }
 

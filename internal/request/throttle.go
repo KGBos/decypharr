@@ -83,12 +83,6 @@ type Throttle struct {
 	logger                              zerolog.Logger
 	journal                             *gateJournal
 	uncertain                           bool
-
-	// requestdl is the shared /requestdl budget; requestdlMatch selects the
-	// requests it applies to. Both are set once at provider startup via
-	// UseRequestdl and nil for providers that do not use it.
-	requestdl      *RequestdlLimiter
-	requestdlMatch func(*http.Request) bool
 }
 
 func NewThrottle(threshold int, cooldown, backoffMax time.Duration, log zerolog.Logger) *Throttle {
@@ -125,44 +119,6 @@ func (b *Throttle) ReadWait() time.Duration {
 	return DefaultReadWait
 }
 
-// UseRequestdl attaches the shared /requestdl budget and the predicate that
-// selects the requests it governs. It is set once at provider construction
-// before any request is served.
-func (b *Throttle) UseRequestdl(limiter *RequestdlLimiter, match func(*http.Request) bool) {
-	b.mu.Lock()
-	b.requestdl = limiter
-	b.requestdlMatch = match
-	b.mu.Unlock()
-}
-
-// requestdlFor returns the shared budget when req is a governed /requestdl
-// call, otherwise nil.
-func (b *Throttle) requestdlFor(req *http.Request) *RequestdlLimiter {
-	if b == nil {
-		return nil
-	}
-	b.mu.Lock()
-	limiter, match := b.requestdl, b.requestdlMatch
-	b.mu.Unlock()
-	if limiter == nil || match == nil || !match(req) {
-		return nil
-	}
-	return limiter
-}
-
-// RequestdlStats exposes the shared budget snapshot for the local API.
-func (b *Throttle) RequestdlStats() RequestdlStats {
-	if b == nil {
-		return RequestdlStats{}
-	}
-	b.mu.Lock()
-	limiter := b.requestdl
-	b.mu.Unlock()
-	if limiter == nil {
-		return RequestdlStats{}
-	}
-	return limiter.Snapshot()
-}
 func (b *Throttle) Before() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -427,14 +383,12 @@ func (b *Throttle) runCounterLog(ctx context.Context, ticks <-chan time.Time) {
 func (b *Throttle) LogCounters() {
 	b.mu.Lock()
 	requests, throttled, reads, read429 := b.requests, b.throttled, b.reads, b.read429
-	limiter := b.requestdl
 	b.mu.Unlock()
 	event := b.logger.Info().
 		Uint64("requests", requests).
 		Uint64("429s", throttled).
 		Uint64("read_requests", reads).
 		Uint64("read_429s", read429)
-	limiter.requestdlLogFields(event)
 	event.Msg("TorBox throttle counters")
 }
 
@@ -513,17 +467,6 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := gate(); err != nil {
 		return nil, err
 	}
-	// The shared /requestdl budget is a separate, provider-wide layer on top
-	// of the circuit: it rate-limits and prioritizes only requestdl calls, and
-	// the final gate re-check means a penalty that starts while this call waits
-	// for a token still results in zero wire calls.
-	limiter := t.throttle.requestdlFor(req)
-	class := ClassOf(ctx)
-	if limiter != nil {
-		if err := limiter.Take(ctx, class); err != nil {
-			return nil, err
-		}
-	}
 	t.throttle.wireMu.Lock()
 	defer t.throttle.wireMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -546,12 +489,6 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	t.throttle.mu.Unlock()
 	resp, err := t.next.RoundTrip(req)
 	t.throttle.Observe(resp, t.read)
-	if limiter != nil {
-		// The bucket bounds the raw server Retry-After itself (its own
-		// requestdl_freeze_max); the breaker's remaining cooldown is passed as
-		// a floor so an escalated breaker wait also holds the bucket.
-		limiter.Observe(resp, class, t.throttle.Remaining())
-	}
 	if outcomeErr := t.throttle.persistOutcome(resp, err); outcomeErr != nil {
 		t.throttle.logger.Error().Err(outcomeErr).Str("wire_failure", wireFailureClass(err)).Msg("TorBox gate outcome not durable; refusing further requests")
 		if resp != nil && resp.Body != nil {

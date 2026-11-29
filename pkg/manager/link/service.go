@@ -328,7 +328,7 @@ func (s *Service) fetchLink(ctx context.Context, entry *storage.Entry, filename 
 	if playback, ok := client.(interface {
 		GetDownloadLinkForPlayback(context.Context, string, *types.File) (types.DownloadLink, error)
 	}); ok {
-		downloadLink, err = playback.GetDownloadLinkForPlayback(request.WithDefaultClass(ctx, request.ClassPlayback), placement.ID, debridFile)
+		downloadLink, err = playback.GetDownloadLinkForPlayback(ctx, placement.ID, debridFile)
 	} else {
 		downloadLink, err = client.GetDownloadLink(ctx, placement.ID, debridFile)
 	}
@@ -490,7 +490,7 @@ func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) er
 // Resolve follows a download link's requestdl redirect through the provider's
 // shared throttle and returns the final CDN URL. Callers that hand a link to an
 // out-of-process consumer (for example the /api/browse download redirect) use
-// it so the requestdl call is charged to the shared budget instead of leaking
+// it so the requestdl call goes through the provider throttle instead of leaking
 // past Decypharr. It is deliberately provider-agnostic (not TorBox-only):
 // validateLink already HEADs the same URL for every provider, so this adds one
 // hop only on the /api/browse download route, after validation has succeeded.
