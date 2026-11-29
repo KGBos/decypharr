@@ -83,6 +83,7 @@ type Throttle struct {
 	logger                              zerolog.Logger
 	journal                             *gateJournal
 	uncertain                           bool
+	failure                             *failureBackoff
 }
 
 func NewThrottle(threshold int, cooldown, backoffMax time.Duration, log zerolog.Logger) *Throttle {
@@ -467,6 +468,9 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := gate(); err != nil {
 		return nil, err
 	}
+	if err := t.throttle.waitFailureBackoff(ctx, req); err != nil {
+		return nil, err
+	}
 	t.throttle.wireMu.Lock()
 	defer t.throttle.wireMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -489,6 +493,7 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	t.throttle.mu.Unlock()
 	resp, err := t.next.RoundTrip(req)
 	t.throttle.Observe(resp, t.read)
+	t.throttle.observeFailure(req, resp)
 	if outcomeErr := t.throttle.persistOutcome(resp, err); outcomeErr != nil {
 		t.throttle.logger.Error().Err(outcomeErr).Str("wire_failure", wireFailureClass(err)).Msg("TorBox gate outcome not durable; refusing further requests")
 		if resp != nil && resp.Body != nil {

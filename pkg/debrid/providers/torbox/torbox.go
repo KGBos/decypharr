@@ -31,6 +31,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/version"
 	"go.uber.org/ratelimit"
+	"golang.org/x/time/rate"
 )
 
 var planSlots = map[string]int{
@@ -52,6 +53,18 @@ var sharedNegativeCache = struct {
 	byProvider map[throttleKey]*NegativeCache
 }{byProvider: make(map[throttleKey]*NegativeCache)}
 
+// TorBox allows 60 uncached torrent creates per hour per key, separately from
+// its 300/minute API limit. Shared per key like the gate, so a reload or a
+// second client cannot reset the pacing.
+var sharedUncachedLimiter = struct {
+	sync.Mutex
+	byProvider map[throttleKey]*rate.Limiter
+}{byProvider: make(map[throttleKey]*rate.Limiter)}
+
+// DefaultUncachedCreatesPerHour stays under TorBox's 60/hour quota so a burst
+// of distinct uncached grabs cannot trip the gate that also serves playback.
+const DefaultUncachedCreatesPerHour = 45.0
+
 type throttleKey struct {
 	configPath string
 	apiKeyHash [sha256.Size]byte
@@ -66,6 +79,7 @@ type Torbox struct {
 	submitClient          *request.Client
 	throttle              *request.Throttle
 	negativeCache         *NegativeCache
+	uncachedLimiter       *rate.Limiter
 	logger                zerolog.Logger
 	Profile               *types.Profile
 	config                config.Debrid
@@ -94,6 +108,8 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	defer sharedThrottle.Unlock()
 	sharedNegativeCache.Lock()
 	defer sharedNegativeCache.Unlock()
+	sharedUncachedLimiter.Lock()
+	defer sharedUncachedLimiter.Unlock()
 
 	headers := map[string]string{
 		"Authorization": fmt.Sprintf("Bearer %s", dc.APIKey),
@@ -114,6 +130,12 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		if err := throttle.WithPersistentState(statePath); err != nil {
 			return nil, fmt.Errorf("TorBox gate state unavailable: %w", err)
 		}
+	}
+
+	uncachedLimiter, ok := sharedUncachedLimiter.byProvider[key]
+	if !ok {
+		uncachedLimiter = rate.NewLimiter(rate.Limit(uncachedCreatesPerHour(dc, _log)/3600), 1)
+		sharedUncachedLimiter.byProvider[key] = uncachedLimiter
 	}
 
 	negCache, negExisting := sharedNegativeCache.byProvider[key]
@@ -173,15 +195,50 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		submitClient:          newClient(submitRL),
 		throttle:              throttle,
 		negativeCache:         negCache,
+		uncachedLimiter:       uncachedLimiter,
 		logger:                _log,
 	}
 	if !existing {
+		// Consecutive /requestdl 5xx responses pause that endpoint (bounded
+		// by torbox_backoff_max); the 429 breaker does not open on 5xx.
+		throttle.UseFailureBackoff(requestdlMatcher(func() string { return tb.Host }), backoffMax)
 		// One ticker per provider gate, including across manager reloads.
 		throttle.StartCounterLogging(context.Background(), request.CounterLogInterval)
 		sharedThrottle.byProvider[key] = throttle
 	}
 
 	return tb, nil
+}
+
+// requestdlMatcher selects this provider's /requestdl calls: same scheme and
+// host, exact path. Host is read through a getter because tests repoint it.
+func requestdlMatcher(host func() string) func(*http.Request) bool {
+	return func(r *http.Request) bool {
+		u, err := url.Parse(host())
+		if err != nil || r.URL == nil {
+			return false
+		}
+		return r.URL.Scheme == u.Scheme && r.URL.Host == u.Host && r.URL.Path == strings.TrimSuffix(u.Path, "/")+requestdlPath
+	}
+}
+
+// uncachedCreatesPerHour reads torbox_uncached_create_rate (for example
+// "45/hour"), falling back to the default for a missing or invalid value and
+// capping at TorBox's 60/hour quota.
+func uncachedCreatesPerHour(dc config.Debrid, log zerolog.Logger) float64 {
+	perHour := DefaultUncachedCreatesPerHour
+	if dc.TorboxUncachedCreateRate != "" {
+		if perMinute, ok := utils.ParseRateValue(dc.TorboxUncachedCreateRate); ok && perMinute > 0 {
+			perHour = perMinute * 60
+		} else {
+			log.Warn().Str("torbox_uncached_create_rate", dc.TorboxUncachedCreateRate).Msg("invalid torbox_uncached_create_rate; using the default")
+		}
+	}
+	if perHour > 60 {
+		log.Warn().Float64("per_hour", perHour).Msg("torbox_uncached_create_rate capped at TorBox's 60/hour")
+		perHour = 60
+	}
+	return perHour
 }
 
 // onlyUsesKey reports whether the download keys are just the main key, in which
@@ -442,6 +499,14 @@ func (tb *Torbox) executeSubmission(ctx context.Context, torrent *types.Torrent,
 
 	formData := map[string]string{
 		"magnet": torrent.Magnet.Link,
+	}
+
+	// Creates that may download uncached count against TorBox's hourly
+	// uncached quota; cached-only creates are checked first and skip this.
+	if torrent.DownloadUncached && tb.uncachedLimiter != nil {
+		if err := tb.uncachedLimiter.Wait(ctx); err != nil {
+			return nil, fmt.Errorf("TorBox uncached create paced: %w", err)
+		}
 	}
 
 	if !torrent.DownloadUncached {

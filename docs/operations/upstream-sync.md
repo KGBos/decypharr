@@ -40,4 +40,6 @@ The Linux Validate job runs the full suite, targeted race tests, vet, both binar
 
 Removed the fork's TorBox submission mediator and the shared `/requestdl` budget with priority lanes (playback, background, probe), including the ffprobe probe-lane tagging from #27. The 429 throttle, circuit breaker, gate journal and negative cache stay. Upstream now dedupes queue imports (#440) and resolves CDN links once, which removes most of the traffic both layers were built to shape. The stable mtime fallback from #27 stays.
 
-Config keys these features read are now ignored: `requestdl_budget`, `requestdl_ramp_seconds`, `requestdl_freeze_max`, `torbox_submission_enabled`, `torbox_cached_check_rate`, `torbox_uncached_create_rate`, `torbox_max_queue_depth`, `torbox_mediator_ramp_seconds`, `torbox_queue_journal_path`. Unknown keys still load.
+Two protections from the removed layers are kept in smaller form (review on #30): uncached `createtorrent` calls are paced per API key at `torbox_uncached_create_rate` (default 45/hour, capped at TorBox's 60/hour uncached quota), and consecutive `/requestdl` 5xx responses pause that endpoint with a jittered exponential backoff (1s doubling, capped at `torbox_backoff_max`), cleared by the next success.
+
+Config keys these features read are now ignored: `requestdl_budget`, `requestdl_ramp_seconds`, `requestdl_freeze_max`, `torbox_submission_enabled`, `torbox_cached_check_rate`, `torbox_max_queue_depth`, `torbox_mediator_ramp_seconds`, `torbox_queue_journal_path`. Unknown keys still load.

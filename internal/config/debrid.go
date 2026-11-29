@@ -13,7 +13,8 @@ type Debrid struct {
 	TorboxReadWaitMax            string   `json:"torbox_read_wait_max,omitempty"`
 	TorboxNegativeCacheTTL       string   `json:"torbox_negative_cache_ttl,omitempty"`
 	TorboxNegativeCacheMax       int      `json:"torbox_negative_cache_max,omitempty"`
-	Provider                     string   `json:"provider,omitempty"` // realdebrid, alldebrid, debridlink, torbox, premiumize
+	TorboxUncachedCreateRate     string   `json:"torbox_uncached_create_rate,omitempty"` // e.g. 45/hour, max 60/hour
+	Provider                     string   `json:"provider,omitempty"`                    // realdebrid, alldebrid, debridlink, torbox, premiumize
 	Name                         string   `json:"name,omitempty"`
 	APIKey                       string   `json:"api_key,omitempty"`
 	DownloadAPIKeys              []string `json:"download_api_keys,omitempty"`
