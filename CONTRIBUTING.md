@@ -31,7 +31,12 @@ An independent don't-merge review or `REQUEST_CHANGES` is a hold. Do not merge w
 
 `master` has GitHub branch protection requiring at least one approving review (dismiss stale reviews). GitHub never counts the author's own approval.
 
-This fork currently has little or no PR CI. Until a real PR check exists, "green CI" is a soft expectation — do not invent a fake required check name.
+"Green CI" means these checks passed on the PR's current head:
+
+- `Validate / linux` and `Validate / assets`
+- `Go validation / build-and-test`
+
+GitHub does not require them (branch protection lists no required status checks), so it will let a PR merge while they are pending or failing. Wait for all of them to pass before merging, and do not turn on auto-merge until they have.
 
 ## Live deploy
 
