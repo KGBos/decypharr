@@ -18,7 +18,7 @@ import (
 func playbackTorbox(t *testing.T, host string, expiry time.Duration) *Torbox {
 	t.Helper()
 	config.SetConfigPath(t.TempDir())
-	tb, err := New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "main-key", DownloadAPIKeys: []string{"private-download-token"}, TorboxBackoffMax: "20ms", RequestdlFreezeMax: "20ms"}, nil)
+	tb, err := New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "main-key", DownloadAPIKeys: []string{"private-download-token"}, TorboxBackoffMax: "20ms"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +56,7 @@ func TestPlaybackStoresCDNAndCapsExpiry(t *testing.T) {
 				t.Fatalf("probe: %v, calls=%d", err, calls.Load())
 			}
 			start := time.Now()
-			dl, err := tb.GetDownloadLinkForPlayback(request.WithClass(context.Background(), request.ClassPlayback), "1", file)
+			dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -146,12 +146,12 @@ func cdnServer(t *testing.T, calls *atomic.Int64) *httptest.Server {
 	return server
 }
 
-// budgetTorbox is playbackTorbox with a budget generous enough that the
-// default call spacing does not slow tests that make several resolutions.
+// budgetTorbox is playbackTorbox with a short backoff so tests that make
+// several resolutions stay fast.
 func budgetTorbox(t *testing.T, host string, expiry time.Duration) *Torbox {
 	t.Helper()
 	config.SetConfigPath(t.TempDir())
-	tb, err := New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "main-key", DownloadAPIKeys: []string{"private-download-token"}, RequestdlBudget: "6000/minute", TorboxBackoffMax: "20ms", RequestdlFreezeMax: "20ms"}, nil)
+	tb, err := New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "main-key", DownloadAPIKeys: []string{"private-download-token"}, TorboxBackoffMax: "20ms"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,11 +160,9 @@ func budgetTorbox(t *testing.T, host string, expiry time.Duration) *Torbox {
 	return tb
 }
 
-func lanes(tb *Torbox) request.RequestdlStats { return tb.RequestdlStats().(request.RequestdlStats) }
-
 // Repair and health probes call GetDownloadLink. They must get the cheap
-// placeholder without touching the network or the requestdl budget.
-func TestProbeLookupsSpendNoRequestdlBudget(t *testing.T) {
+// placeholder without touching the network.
+func TestProbeLookupsMakeNoRequestdlCall(t *testing.T) {
 	var calls atomic.Int64
 	server := cdnServer(t, &calls)
 	tb := playbackTorbox(t, server.URL, time.Hour)
@@ -177,39 +175,19 @@ func TestProbeLookupsSpendNoRequestdlBudget(t *testing.T) {
 			}
 		}
 	}
-	if s := lanes(tb); calls.Load() != 0 || s.RequestsPlayback != 0 || s.RequestsBackground != 0 {
-		t.Fatalf("probe spent requestdl: wire=%d stats=%+v", calls.Load(), s)
+	if calls.Load() != 0 {
+		t.Fatalf("probe called requestdl: wire=%d", calls.Load())
 	}
 }
 
-// The admission lane follows the caller's class: playback is charged to the
-// playback lane, unclassified (bulk) work to the background lane.
-func TestPlaybackResolutionIsChargedToTheCallersLane(t *testing.T) {
-	var calls atomic.Int64
-	server := cdnServer(t, &calls)
-	tb := budgetTorbox(t, server.URL, time.Hour)
-	if _, err := tb.GetDownloadLinkForPlayback(request.WithClass(context.Background(), request.ClassPlayback), "1", &types.File{Id: "2", Link: "torbox://1/2", Name: "a"}); err != nil {
-		t.Fatal(err)
-	}
-	if s := lanes(tb); s.RequestsPlayback != 1 || s.RequestsBackground != 0 {
-		t.Fatalf("playback call: %+v", s)
-	}
-	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", &types.File{Id: "3", Link: "torbox://1/3", Name: "b"}); err != nil {
-		t.Fatal(err)
-	}
-	if s := lanes(tb); s.RequestsPlayback != 1 || s.RequestsBackground != 1 || calls.Load() != 2 {
-		t.Fatalf("unclassified call: wire=%d stats=%+v", calls.Load(), s)
-	}
-}
-
-// An expired cached CDN URL is replaced by exactly one new budgeted
+// An expired cached CDN URL is replaced by exactly one new
 // resolution, which is then cached again.
 func TestPlaybackReresolvesOnceAfterCDNExpiry(t *testing.T) {
 	var calls atomic.Int64
 	server := cdnServer(t, &calls)
 	tb := budgetTorbox(t, server.URL, time.Hour)
 	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie", Size: 20}
-	play := request.WithClass(context.Background(), request.ClassPlayback)
+	play := context.Background()
 
 	dl, err := tb.GetDownloadLinkForPlayback(play, "1", file)
 	if err != nil || calls.Load() != 1 {
@@ -222,8 +200,8 @@ func TestPlaybackReresolvesOnceAfterCDNExpiry(t *testing.T) {
 	if err != nil || fresh.DownloadLink != "https://cdn.example.test/movie" || !fresh.ExpiresAt.After(time.Now()) {
 		t.Fatalf("after expiry: link=%q expires=%v err=%v", fresh.DownloadLink, fresh.ExpiresAt, err)
 	}
-	if calls.Load() != 2 || lanes(tb).RequestsPlayback != 2 {
-		t.Fatalf("expiry cost: wire=%d stats=%+v, want exactly one more resolution", calls.Load(), lanes(tb))
+	if calls.Load() != 2 {
+		t.Fatalf("expiry cost: wire=%d, want exactly one more resolution", calls.Load())
 	}
 	if _, err := tb.GetDownloadLinkForPlayback(play, "1", file); err != nil || calls.Load() != 2 {
 		t.Fatalf("fresh link not cached: %v, calls=%d", err, calls.Load())

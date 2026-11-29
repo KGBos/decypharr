@@ -39,7 +39,7 @@ var (
 // replacement), so a fallback of time.Now() gave such a file a new mtime on
 // every rebuild; Jellyfin then saw it as changed, discarded the extracted
 // media info and re-probed it, and a full scan of those re-probes saturated
-// the shared /requestdl budget (incident #1027).
+// TorBox /requestdl (incident #1027).
 var fallbackModTime = time.Unix(0, 0).UTC()
 
 // NewFile creates a new file

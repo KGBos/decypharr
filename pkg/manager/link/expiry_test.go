@@ -12,7 +12,6 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/request"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/providers/torbox"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -96,8 +95,5 @@ func TestTorboxPlaybackRangesUseCDNAfterOneRequestdl(t *testing.T) {
 	}
 	if requestdlCalls.Load() != 1 || cdnCalls.Load() != 3 {
 		t.Fatalf("requestdl=%d cdn=%d", requestdlCalls.Load(), cdnCalls.Load())
-	}
-	if stats := tb.RequestdlStats().(request.RequestdlStats); stats.RequestsPlayback != 1 {
-		t.Fatalf("playback budget=%+v", stats)
 	}
 }

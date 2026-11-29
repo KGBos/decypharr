@@ -40,10 +40,7 @@ func TestTorboxHEADBackpressureIsNotCached(t *testing.T) {
 		_, _ = w.Write([]byte(`{"success":true,"data":"` + server.URL + `/cdn"}`))
 	}))
 	defer server.Close()
-	// The bucket honors the raw Retry-After independently of
-	// torbox_backoff_max; pin requestdl_freeze_max low here too so this test
-	// keeps exercising recovery instead of a 120s freeze.
-	tb, err := torbox.New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "test", DownloadAPIKeys: []string{"test"}, TorboxBackoffMax: "20ms", TorboxBreakerThreshold: 1, TorboxBreakerCooldown: "20ms", RequestdlFreezeMax: "20ms"}, nil)
+	tb, err := torbox.New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "test", DownloadAPIKeys: []string{"test"}, TorboxBackoffMax: "20ms", TorboxBreakerThreshold: 1, TorboxBreakerCooldown: "20ms"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,8 +60,5 @@ func TestTorboxHEADBackpressureIsNotCached(t *testing.T) {
 	dl, err := service.GetLink(context.Background(), entry, "file")
 	if err != nil || dl.Empty() || calls.Load() != 2 {
 		t.Fatalf("HEAD did not recover automatically: %v, calls=%d", err, calls.Load())
-	}
-	if stats := tb.RequestdlStats().(request.RequestdlStats); stats.RequestsPlayback != 2 {
-		t.Fatalf("requestdl was not charged to playback: %+v", stats)
 	}
 }

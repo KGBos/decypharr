@@ -1,0 +1,122 @@
+package torbox
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
+	"github.com/sirrobot01/decypharr/pkg/debrid/types"
+	"golang.org/x/time/rate"
+)
+
+// Distinct uncached grabs are paced to stay under TorBox's 60/hour uncached
+// quota; cached-only creates are checked first and never wait for that token.
+func TestUncachedCreatesArePacedCachedCreatesAreNot(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	var creates atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/torrents/checkcached":
+			hash := r.URL.Query().Get("hash")
+			_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+		case "/api/torrents/createtorrent":
+			creates.Add(1)
+			hash := strings.TrimPrefix(r.FormValue("magnet"), "magnet:?xt=urn:btih:")
+			_, _ = fmt.Fprintf(w, `{"success":true,"data":{"torrent_id":41,"hash":%q}}`, hash)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	tb := testTorbox(server.URL)
+	tb.uncachedLimiter = rate.NewLimiter(rate.Limit(1.0/3600), 1)
+	torrent := func(hash string, uncached bool) *types.Torrent {
+		return &types.Torrent{InfoHash: hash, DownloadUncached: uncached, Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:" + hash}}
+	}
+
+	if _, err := tb.SubmitMagnet(torrent("aa01", true)); err != nil {
+		t.Fatalf("first uncached create: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := tb.executeSubmission(ctx, torrent("aa02", true), "aa02"); err == nil {
+		t.Fatal("second uncached create within the hour was not paced")
+	}
+	if creates.Load() != 1 {
+		t.Fatalf("creates=%d after a paced uncached create, want 1", creates.Load())
+	}
+	for _, hash := range []string{"bb01", "bb02", "bb03"} {
+		start := time.Now()
+		if _, err := tb.SubmitMagnet(torrent(hash, false)); err != nil {
+			t.Fatalf("cached create %s: %v", hash, err)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Fatalf("cached create %s waited %s for the uncached quota", hash, waited)
+		}
+	}
+	if creates.Load() != 4 {
+		t.Fatalf("creates=%d, want 1 uncached + 3 cached", creates.Load())
+	}
+}
+
+func TestUncachedCreateRateConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  float64
+	}{
+		{"", DefaultUncachedCreatesPerHour},
+		{"30/hour", 30},
+		{"1/minute", 60},
+		{"120/hour", 60},
+		{"bogus", DefaultUncachedCreatesPerHour},
+	} {
+		if got := uncachedCreatesPerHour(config.Debrid{TorboxUncachedCreateRate: tc.value}, zerolog.Nop()); got != tc.want {
+			t.Errorf("torbox_uncached_create_rate=%q: %v per hour, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
+// Repeated /requestdl 5xx (TorBox 500 DATABASE_ERROR) must not let every cold
+// read call the endpoint again at the general client rate: successive
+// resolutions wait out a growing pause, and a caller that cannot wait makes no
+// wire call at all.
+func TestRequestdlOutageBacksOffSuccessiveResolutions(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file); err == nil {
+		t.Fatal("first resolution succeeded against a 500")
+	}
+	start := time.Now()
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file); err == nil {
+		t.Fatal("second resolution succeeded against a 500")
+	}
+	if waited := time.Since(start); waited < 400*time.Millisecond {
+		t.Fatalf("second resolution waited only %s after a 500", waited)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := tb.GetDownloadLinkForPlayback(ctx, "1", file); err == nil {
+		t.Fatal("impatient resolution succeeded during the pause")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("requestdl wire calls=%d, want 2 (the paused call makes none)", calls.Load())
+	}
+}

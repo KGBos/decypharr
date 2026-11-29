@@ -16,8 +16,8 @@ func (m *Manager) GetDownloadLink(ctx context.Context, entry *storage.Entry, fil
 }
 
 // ResolveRequestdlURL follows a download link's requestdl redirect through the
-// provider's shared budget and returns the final CDN URL, so an out-of-process
-// consumer does not call /requestdl outside the budget.
+// provider's throttle and returns the final CDN URL, so an out-of-process
+// consumer does not call /requestdl outside it.
 func (m *Manager) ResolveRequestdlURL(ctx context.Context, link types.DownloadLink) (string, error) {
 	return m.linkService.Resolve(ctx, link)
 }

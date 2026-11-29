@@ -12,7 +12,6 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/request"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/providers/torbox"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -31,7 +30,7 @@ func TestTorboxConcurrentPlaybackOpensCostOneRequestdl(t *testing.T) {
 		_, _ = fmt.Fprintf(w, `{"success":true,"data":%q}`, cdn.URL+"/movie")
 	}))
 	defer api.Close()
-	tb, err := torbox.New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "test", DownloadAPIKeys: []string{"test"}, RequestdlBudget: "6000/minute", TorboxBackoffMax: "20ms"}, nil)
+	tb, err := torbox.New(config.Debrid{Name: "torbox-test", Provider: "torbox", APIKey: "test", DownloadAPIKeys: []string{"test"}, TorboxBackoffMax: "20ms"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,8 +54,5 @@ func TestTorboxConcurrentPlaybackOpensCostOneRequestdl(t *testing.T) {
 	wg.Wait()
 	if got := requestdlCalls.Load(); got != 1 {
 		t.Fatalf("%d concurrent opens made %d requestdl calls, want 1", readers, got)
-	}
-	if stats := tb.RequestdlStats().(request.RequestdlStats); stats.RequestsPlayback != 1 || stats.RequestsBackground != 0 {
-		t.Fatalf("budget charge = %+v, want exactly one playback admission", stats)
 	}
 }
