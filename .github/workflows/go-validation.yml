@@ -1,10 +1,7 @@
 name: Go validation
 
 on:
-  # PR branches are covered by pull_request; push only for master itself.
   push:
-    branches:
-      - master
   pull_request:
     branches:
       - master
