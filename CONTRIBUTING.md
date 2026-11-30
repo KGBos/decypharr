@@ -31,12 +31,9 @@ An independent don't-merge review or `REQUEST_CHANGES` is a hold. Do not merge w
 
 `master` has GitHub branch protection requiring at least one approving review (dismiss stale reviews). GitHub never counts the author's own approval.
 
-"Green CI" means these checks passed on the PR's current head:
+"Green CI" means the `Go validation / build-and-test` check passed on the PR's current head. That one job runs the asset check, build, vet, full tests, race tests and the FUSE lifecycle test.
 
-- `Validate / linux` and `Validate / assets`
-- `Go validation / build-and-test`
-
-GitHub does not require them (branch protection lists no required status checks), so it will let a PR merge while they are pending or failing. Wait for all of them to pass before merging, and do not turn on auto-merge until they have.
+GitHub does not require it (branch protection lists no required status checks), so it will let a PR merge while it is pending or failing. Wait for it to pass before merging, and do not turn on auto-merge until it has.
 
 ## Live deploy
 
