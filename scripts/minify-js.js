@@ -40,31 +40,25 @@ const minifyOptions = {
 };
 
 async function minifyFile(inputPath, outputPath) {
-    try {
-        console.log(`🗜️  Minifying ${path.basename(inputPath)}...`);
+    console.log(`🗜️  Minifying ${path.basename(inputPath)}...`);
 
-        const code = fs.readFileSync(inputPath, 'utf8');
-        const result = await minify(code, minifyOptions);
+    const code = fs.readFileSync(inputPath, 'utf8');
+    const result = await minify(code, minifyOptions);
 
-        if (result.error) {
-            throw result.error;
-        }
-
-        fs.writeFileSync(outputPath, result.code);
-
-        // Show size reduction
-        const originalSize = fs.statSync(inputPath).size;
-        const minifiedSize = fs.statSync(outputPath).size;
-        const reduction = ((originalSize - minifiedSize) / originalSize * 100).toFixed(1);
-
-        console.log(`   ✓ ${path.basename(inputPath)}: ${(originalSize / 1024).toFixed(1)}KB → ${(minifiedSize / 1024).toFixed(1)}KB (${reduction}% reduction)`);
-
-        return {original: originalSize, minified: minifiedSize};
-
-    } catch (error) {
-        console.error(`   ✗ Error minifying ${inputPath}:`, error.message);
-        return null;
+    if (result.error) {
+        throw result.error;
     }
+
+    fs.writeFileSync(outputPath, result.code);
+
+    // Show size reduction
+    const originalSize = fs.statSync(inputPath).size;
+    const minifiedSize = fs.statSync(outputPath).size;
+    const reduction = ((originalSize - minifiedSize) / originalSize * 100).toFixed(1);
+
+    console.log(`   ✓ ${path.basename(inputPath)}: ${(originalSize / 1024).toFixed(1)}KB → ${(minifiedSize / 1024).toFixed(1)}KB (${reduction}% reduction)`);
+
+    return {original: originalSize, minified: minifiedSize};
 }
 
 async function minifyAllJS() {
@@ -89,7 +83,6 @@ async function minifyAllJS() {
 
         let totalOriginal = 0;
         let totalMinified = 0;
-        let processedFiles = 0;
 
         // Minify each file
         for (const file of jsFiles) {
@@ -97,18 +90,13 @@ async function minifyAllJS() {
             const outputPath = path.join(buildDir, file);
             const result = await minifyFile(inputPath, outputPath);
 
-            if (result) {
-                totalOriginal += result.original;
-                totalMinified += result.minified;
-                processedFiles++;
-            }
+            totalOriginal += result.original;
+            totalMinified += result.minified;
         }
 
-        if (processedFiles > 0) {
-            const totalReduction = ((totalOriginal - totalMinified) / totalOriginal * 100).toFixed(1);
-            console.log(`\nSuccessfully minified ${processedFiles}/${jsFiles.length} JavaScript file(s)`);
-            console.log(`📊 Total: ${(totalOriginal / 1024).toFixed(1)}KB → ${(totalMinified / 1024).toFixed(1)}KB (${totalReduction}% reduction)`);
-        }
+        const totalReduction = ((totalOriginal - totalMinified) / totalOriginal * 100).toFixed(1);
+        console.log(`\nSuccessfully minified ${jsFiles.length} JavaScript file(s)`);
+        console.log(`📊 Total: ${(totalOriginal / 1024).toFixed(1)}KB → ${(totalMinified / 1024).toFixed(1)}KB (${totalReduction}% reduction)`);
 
     } catch (error) {
         console.error('💥 Error during JavaScript minification:', error);
