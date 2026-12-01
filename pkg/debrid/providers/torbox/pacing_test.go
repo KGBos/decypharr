@@ -120,3 +120,39 @@ func TestRequestdlOutageBacksOffSuccessiveResolutions(t *testing.T) {
 		t.Fatalf("requestdl wire calls=%d, want 2 (the paused call makes none)", calls.Load())
 	}
 }
+
+// A dead torrent's repeated 500 DATABASE_ERROR must not delay /requestdl for a
+// healthy torrent (KGBos/liteflix#1091: one dead torrent stalled every read).
+func TestRequestdlDeadTorrentDoesNotDelayHealthyTorrent(t *testing.T) {
+	var deadCalls, healthyCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("torrent_id") == "1" {
+			deadCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+			return
+		}
+		healthyCalls.Add(1)
+		_, _ = fmt.Fprint(w, `{"success":true,"data":"https://cdn.example.test/healthy"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	dead := &types.File{Id: "2", Link: "torbox://1/2", Name: "dead"}
+	healthy := &types.File{Id: "3", Link: "torbox://7/3", Name: "healthy"}
+
+	for range 2 {
+		if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", dead); err == nil {
+			t.Fatal("dead torrent resolved against a 500")
+		}
+	}
+	start := time.Now()
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "7", healthy); err != nil {
+		t.Fatalf("healthy torrent: %v", err)
+	}
+	if waited := time.Since(start); waited > 200*time.Millisecond {
+		t.Fatalf("healthy torrent waited %s behind a dead torrent", waited)
+	}
+	if deadCalls.Load() != 2 || healthyCalls.Load() != 1 {
+		t.Fatalf("wire calls dead=%d healthy=%d, want 2 and 1", deadCalls.Load(), healthyCalls.Load())
+	}
+}

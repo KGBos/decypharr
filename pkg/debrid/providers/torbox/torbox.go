@@ -258,8 +258,9 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		logger:                _log,
 	}
 	if !existing {
-		// Consecutive /requestdl 5xx responses pause that endpoint (bounded
-		// by torbox_backoff_max); the 429 breaker does not open on 5xx.
+		// Consecutive /requestdl 5xx responses pause that torrent's requests,
+		// and an outage across many torrents pauses the endpoint (bounded by
+		// torbox_backoff_max); the 429 breaker does not open on 5xx.
 		throttle.UseFailureBackoff(requestdlMatcher(func() string { return tb.Host }), backoffMax)
 		// One ticker per provider gate, including across manager reloads.
 		throttle.StartCounterLogging(context.Background(), request.CounterLogInterval)
@@ -269,15 +270,21 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	return tb, nil
 }
 
-// requestdlMatcher selects this provider's /requestdl calls: same scheme and
-// host, exact path. Host is read through a getter because tests repoint it.
-func requestdlMatcher(host func() string) func(*http.Request) bool {
-	return func(r *http.Request) bool {
+// requestdlMatcher selects this provider's /requestdl calls (same scheme and
+// host, exact path) and keys their 5xx pause on torrent_id: a dead torrent
+// answers 500 DATABASE_ERROR on every request, and that must not delay
+// requestdl for other torrents. Host is read through a getter because tests
+// repoint it.
+func requestdlMatcher(host func() string) request.FailureKey {
+	return func(r *http.Request) (string, bool) {
 		u, err := url.Parse(host())
 		if err != nil || r.URL == nil {
-			return false
+			return "", false
 		}
-		return r.URL.Scheme == u.Scheme && r.URL.Host == u.Host && r.URL.Path == strings.TrimSuffix(u.Path, "/")+requestdlPath
+		if r.URL.Scheme != u.Scheme || r.URL.Host != u.Host || r.URL.Path != strings.TrimSuffix(u.Path, "/")+requestdlPath {
+			return "", false
+		}
+		return r.URL.Query().Get("torrent_id"), true
 	}
 }
 
