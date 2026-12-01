@@ -90,6 +90,9 @@ type Torbox struct {
 	downloadPresentLoadedAt time.Time
 	downloadPresentFailedAt time.Time
 	downloadPresentErr      error
+	// downloadMissing records when a direct lookup confirmed a torrent gone,
+	// so the other files of that torrent do not repeat the lookup.
+	downloadMissing map[string]time.Time
 }
 
 const (
@@ -101,7 +104,48 @@ const (
 	// measured from when that load finished, so a sweep over many files
 	// cannot page through the whole account once per file while TorBox fails.
 	downloadPresentRetryWait = time.Minute
+	// downloadMissingTTL bounds how long a confirmed-missing torrent is
+	// reported without a fresh lookup, so a recovered torrent is seen again.
+	downloadMissingTTL = 15 * time.Minute
 )
+
+// presenceRecord is the part of a TorBox torrent record the repair probe
+// trusts. Pointers tell an omitted or null field apart from a false one.
+type presenceRecord struct {
+	Id              *int  `json:"id"`
+	DownloadPresent *bool `json:"download_present"`
+}
+
+// decodePresence reads a /torrents/mylist?id= response. TorBox sometimes
+// returns data as a one-element array instead of an object.
+func decodePresence(body []byte) (success bool, providerError any, record *presenceRecord, err error) {
+	var envelope struct {
+		Success bool               `json:"success"`
+		Error   any                `json:"error"`
+		Data    stdjson.RawMessage `json:"data"`
+	}
+	if err := stdjson.Unmarshal(body, &envelope); err != nil {
+		return false, nil, nil, err
+	}
+	raw := bytes.TrimSpace(envelope.Data)
+	switch {
+	case len(raw) == 0 || bytes.Equal(raw, []byte("null")):
+	case raw[0] == '[':
+		var items []presenceRecord
+		if err := stdjson.Unmarshal(raw, &items); err != nil {
+			return false, nil, nil, err
+		}
+		if len(items) == 1 {
+			record = &items[0]
+		}
+	default:
+		record = &presenceRecord{}
+		if err := stdjson.Unmarshal(raw, record); err != nil {
+			return false, nil, nil, err
+		}
+	}
+	return envelope.Success, envelope.Error, record, nil
+}
 
 // requestdlPath is the TorBox endpoint that resolves a file into a
 // short-lived CDN URL. It has a much tighter practical ceiling than the rest
@@ -821,9 +865,10 @@ func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
 }
 
 // confirmDownloadPresent asks TorBox directly, bypassing its listing cache,
-// whether it still holds torrentID. Only a 404 ITEM_NOT_FOUND or a record
-// with download_present=false counts as gone; anything else is an error, so
-// the probe defers instead of reporting the file broken.
+// whether it still holds torrentID. Only a 404 ITEM_NOT_FOUND, or a record
+// for that same ID with an explicit download_present=false, counts as gone.
+// Anything else is an error, so the probe defers instead of reporting the
+// file broken.
 func (tb *Torbox) confirmDownloadPresent(ctx context.Context, torrentID string) (bool, error) {
 	query := url.Values{"id": {torrentID}, "bypass_cache": {"true"}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.Host+"/api/torrents/mylist?"+query.Encode(), nil)
@@ -839,9 +884,8 @@ func (tb *Torbox) confirmDownloadPresent(ctx context.Context, torrentID string) 
 	if err != nil {
 		return false, err
 	}
-	var res InfoResponse
-	decodeErr := res.UnmarshalJSON(body)
-	if resp.StatusCode == http.StatusNotFound && decodeErr == nil && torboxCode(res.Error) == "ITEM_NOT_FOUND" {
+	success, providerError, record, decodeErr := decodePresence(body)
+	if resp.StatusCode == http.StatusNotFound && decodeErr == nil && torboxCode(providerError) == "ITEM_NOT_FOUND" {
 		return false, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -850,10 +894,16 @@ func (tb *Torbox) confirmDownloadPresent(ctx context.Context, torrentID string) 
 	if decodeErr != nil {
 		return false, fmt.Errorf("decode TorBox torrent %s: %w", torrentID, decodeErr)
 	}
-	if !res.Success || res.Data == nil {
-		return false, fmt.Errorf("torbox API error: torrent lookup failed: %s", torboxCode(res.Error))
+	if !success || record == nil {
+		return false, fmt.Errorf("torbox API error: torrent lookup failed: %s", torboxCode(providerError))
 	}
-	return res.Data.DownloadPresent, nil
+	if record.Id == nil || strconv.Itoa(*record.Id) != torrentID {
+		return false, fmt.Errorf("torbox API error: lookup for torrent %s returned a different record", torrentID)
+	}
+	if record.DownloadPresent == nil {
+		return false, fmt.Errorf("torbox API error: lookup for torrent %s has no download_present", torrentID)
+	}
+	return *record.DownloadPresent, nil
 }
 
 func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
@@ -1213,7 +1263,8 @@ func (tb *Torbox) RefreshDownloadLinks() error {
 // torrent the account listing (reloaded once older than downloadPresentTTL)
 // shows as present is healthy. Anything else, including a torrent added after
 // the last load, is confirmed with a direct uncached lookup before it is
-// reported unavailable.
+// reported unavailable. A confirmed loss is remembered for
+// downloadMissingTTL, so the other files of that torrent skip the lookup.
 func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1239,15 +1290,23 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 	if tb.downloadPresent[torrentID] {
 		return nil
 	}
+	if at, ok := tb.downloadMissing[torrentID]; ok && time.Since(at) < downloadMissingTTL {
+		return customerror.HosterUnavailableError
+	}
 	present, err := tb.confirmDownloadPresent(ctx, torrentID)
 	if err != nil {
 		return err
 	}
-	tb.downloadPresent[torrentID] = present
-	if !present {
-		return customerror.HosterUnavailableError
+	if present {
+		tb.downloadPresent[torrentID] = true
+		delete(tb.downloadMissing, torrentID)
+		return nil
 	}
-	return nil
+	if tb.downloadMissing == nil {
+		tb.downloadMissing = make(map[string]time.Time)
+	}
+	tb.downloadMissing[torrentID] = time.Now()
+	return customerror.HosterUnavailableError
 }
 
 func (tb *Torbox) GetAvailableSlots() (int, error) {
