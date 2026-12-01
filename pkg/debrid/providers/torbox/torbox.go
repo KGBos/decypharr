@@ -83,10 +83,25 @@ type Torbox struct {
 	logger                zerolog.Logger
 	Profile               *types.Profile
 	config                config.Debrid
-	downloadPresentCache  sync.Map
-	downloadPresentMu     sync.Mutex
-	downloadPresentLoaded bool
+	// downloadPresent is the repair probe's view of the account listing,
+	// keyed by TorBox torrent ID. downloadPresentMu guards every field below.
+	downloadPresentMu        sync.Mutex
+	downloadPresent          map[string]bool
+	downloadPresentLoadedAt  time.Time
+	downloadPresentAttemptAt time.Time
+	downloadPresentErr       error
 }
+
+const (
+	// downloadPresentTTL bounds how stale the repair probe's listing may be.
+	// The listing used to load once per process, so every sweep after the
+	// first judged newer torrents against a snapshot that predated them.
+	downloadPresentTTL = 15 * time.Minute
+	// downloadPresentRetryWait spaces listing reloads that a probe miss or a
+	// failed load triggers, so a sweep over many files cannot page through
+	// the whole account once per file.
+	downloadPresentRetryWait = time.Minute
+)
 
 // requestdlPath is the TorBox endpoint that resolves a file into a
 // short-lived CDN URL. It has a much tighter practical ceiling than the rest
@@ -747,28 +762,55 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 	return t, nil
 }
 
-func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
+// loadDownloadPresent pages through the account listing and returns each
+// torrent's download_present flag. It returns nothing on error, so a failed
+// reload never leaves a half-filled view behind.
+func (tb *Torbox) loadDownloadPresent(ctx context.Context) (map[string]bool, error) {
+	present := make(map[string]bool)
 	offset := 0
-	total := 0
 	for {
 		var res TorrentsListResponse
 		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
+			return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 		}
 		if res.Data == nil || len(*res.Data) == 0 {
 			break
 		}
 		for _, t := range *res.Data {
-			tb.downloadPresentCache.Store(strconv.Itoa(t.Id), t.DownloadPresent)
+			present[strconv.Itoa(t.Id)] = t.DownloadPresent
 		}
-		total += len(*res.Data)
 		offset += len(*res.Data)
 	}
-	tb.logger.Info().Int("count", total).Msg("loaded download_present cache for repair")
+	tb.logger.Info().Int("count", len(present)).Msg("loaded download_present cache for repair")
+	return present, nil
+}
+
+// refreshDownloadPresent reloads the listing unless a reload was attempted
+// within downloadPresentRetryWait, in which case it returns that attempt's
+// error. The caller must hold downloadPresentMu.
+func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
+	if !tb.downloadPresentAttemptAt.IsZero() && time.Since(tb.downloadPresentAttemptAt) < downloadPresentRetryWait {
+		return tb.downloadPresentErr
+	}
+	attemptAt := time.Now()
+	present, err := tb.loadDownloadPresent(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			// Hold off further reloads only for provider failures; a
+			// cancelled probe says nothing about TorBox.
+			tb.downloadPresentAttemptAt = attemptAt
+			tb.downloadPresentErr = err
+		}
+		return err
+	}
+	tb.downloadPresent = present
+	tb.downloadPresentLoadedAt = attemptAt
+	tb.downloadPresentAttemptAt = attemptAt
+	tb.downloadPresentErr = nil
 	return nil
 }
 
@@ -1119,24 +1161,16 @@ func (tb *Torbox) RefreshDownloadLinks() error {
 	return tb.accountsManager.RefreshLinks(tb.fetchDownloadLinks)
 }
 
+// CheckFile reports whether TorBox still holds the torrent behind link. It
+// answers from the account listing, reloaded once it is older than
+// downloadPresentTTL. A torrent missing from a listing older than
+// downloadPresentRetryWait triggers one reload before it is reported
+// unavailable, so a torrent added after the last load is not mistaken for a
+// lost one.
 func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	tb.downloadPresentMu.Lock()
-	if err := ctx.Err(); err != nil {
-		tb.downloadPresentMu.Unlock()
-		return err
-	}
-	if !tb.downloadPresentLoaded {
-		if err := tb.loadDownloadPresent(ctx); err != nil {
-			tb.downloadPresentMu.Unlock()
-			return err
-		}
-		tb.downloadPresentLoaded = true
-	}
-	tb.downloadPresentMu.Unlock()
-
 	torrentID := link
 	if after, ok := strings.CutPrefix(link, "torbox://"); ok {
 		parts := strings.SplitN(after, "/", 2)
@@ -1145,16 +1179,27 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		}
 	}
 
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if present, ok := tb.downloadPresentCache.Load(torrentID); ok {
-		if !present.(bool) {
-			return customerror.HosterUnavailableError
+	if tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL {
+		if err := tb.refreshDownloadPresent(ctx); err != nil {
+			return err
 		}
-		return nil
 	}
-	return customerror.HosterUnavailableError
+	present, ok := tb.downloadPresent[torrentID]
+	if !ok && time.Since(tb.downloadPresentLoadedAt) >= downloadPresentRetryWait {
+		if err := tb.refreshDownloadPresent(ctx); err != nil {
+			return err
+		}
+		present, ok = tb.downloadPresent[torrentID]
+	}
+	if !ok || !present {
+		return customerror.HosterUnavailableError
+	}
+	return nil
 }
 
 func (tb *Torbox) GetAvailableSlots() (int, error) {
