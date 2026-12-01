@@ -12,7 +12,6 @@ import (
 	"github.com/sirrobot01/decypharr/internal/logger"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
-	"github.com/sirrobot01/decypharr/pkg/usenet/parser"
 )
 
 // JobType represents the type of processing job
@@ -27,12 +26,10 @@ const (
 type Job struct {
 	ID             string
 	Type           JobType
-	Request        *ImportRequest               // The original import request
-	DebridTorrent  *debridTypes.Torrent         // Torrent placement created before the active-download gate
-	NZBMeta        *storage.NZB                 // NZB metadata parsed before the active-download gate
-	NZBGroups      map[string]*parser.FileGroup // NZB file groups parsed before the active-download gate
-	Entry          *storage.Entry               // Entry created during processing
-	ResumeExisting bool                         // Continue an already persisted provider placement
+	Request        *ImportRequest       // The original import request
+	DebridTorrent  *debridTypes.Torrent // Torrent placement created before the active-download gate
+	Entry          *storage.Entry       // Entry created during processing
+	ResumeExisting bool                 // Continue an already persisted provider placement
 	CreatedAt      time.Time
 }
 

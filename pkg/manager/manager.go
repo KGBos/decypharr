@@ -351,12 +351,7 @@ func (m *Manager) initLinkService() {
 
 func (m *Manager) initJobQueue() {
 	m.jobQueue = NewJobQueue(m.ctx, m.config.MaxActiveDownloads, m.processJob)
-	// Restore persisted active/queued downloads in the background. With large
-	// queues this re-parses thousands of NZBs over the network, and running it
-	// inline blocked manager construction — and therefore the HTTP server —
-	// for 60-90 minutes on big libraries, during which every arr reported
-	// "download client unavailable". Backgrounding lets the API serve and the
-	// worker pool drain immediately while the restore catches up.
+	// Restore the queue in the background so large backlogs do not delay startup.
 	m.startDownloadTask(func() {
 		defer func() {
 			if r := recover(); r != nil {

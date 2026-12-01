@@ -84,13 +84,13 @@ func (d *Downloader) download(ctx context.Context, torrent *storage.Entry) error
 	}
 	torrentMountPath := d.manager.GetTorrentMountPath(torrent)
 	if isMultiSeason {
-		seasonResults := convertToMultiSeason(torrent, seasons)
-		for _, result := range seasonResults {
+		var failures []error
+		for _, result := range convertToMultiSeason(torrent, seasons) {
 			if saved, err := d.manager.queue.GetTorrent(result.InfoHash); err == nil && saved.IsComplete {
 				continue
 			}
 			if err := d.manager.queue.Add(result); err != nil {
-				d.logger.Error().Err(err).Msgf("Failed to save season torrent")
+				failures = append(failures, fmt.Errorf("save season %q: %w", result.Name, err))
 				continue
 			}
 			if err := d.process(ctx, result, torrentMountPath); err != nil {
@@ -98,12 +98,13 @@ func (d *Downloader) download(ctx context.Context, torrent *storage.Entry) error
 					return err
 				}
 				d.markAsError(result, err)
+				failures = append(failures, fmt.Errorf("process season %q: %w", result.Name, err))
 			}
 		}
-		// Parent has been fanned out into season entries; mark it complete so
-		// it leaves the downloading queue instead of getting re-processed.
-		d.completeEntry(torrent)
-		return nil
+		if err := errors.Join(failures...); err != nil {
+			return err
+		}
+		return d.completeEntry(torrent)
 	}
 	return d.process(ctx, torrent, torrentMountPath)
 }
@@ -115,7 +116,9 @@ func (d *Downloader) process(ctx context.Context, entry *storage.Entry, mountPat
 	case config.DownloadActionSymlink:
 		return d.processSymlink(ctx, entry, mountPath)
 	case config.DownloadActionNone:
-		d.completeEntry(entry)
+		if err := d.completeEntry(entry); err != nil {
+			return err
+		}
 		// Remove entry from queue
 		_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
 		return nil
@@ -124,18 +127,18 @@ func (d *Downloader) process(ctx context.Context, entry *storage.Entry, mountPat
 	}
 }
 
-func (d *Downloader) completeEntry(entry *storage.Entry) {
-	d.markAsCompleted(entry)
+func (d *Downloader) completeEntry(entry *storage.Entry) error {
+	completed := *entry
+	completed.MarkAsCompleted(entry.DownloadPath())
+	if err := d.manager.queue.Update(&completed); err != nil {
+		return fmt.Errorf("save completed download %q: %w", entry.Name, err)
+	}
+	*entry = completed
 	d.manager.strm.SyncEntryAsync(entry)
 	d.notifyCompleted(entry)
 	d.triggerArrRefresh(entry)
 	d.manager.ReindexArrEntry(entry.Category, entry.InfoHash)
-}
-
-func (d *Downloader) markAsCompleted(entry *storage.Entry) {
-	// Mark as completed
-	entry.MarkAsCompleted(entry.DownloadPath())
-	_ = d.manager.queue.Update(entry)
+	return nil
 }
 
 func (d *Downloader) notifyCompleted(entry *storage.Entry) {
@@ -222,9 +225,7 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 		}
 	}
 
-	d.completeEntry(entry)
-
-	return nil
+	return d.completeEntry(entry)
 }
 
 func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, entry *storage.Entry, files []*storage.File, mountPath string, symlinkDir string) ([]string, error) {
@@ -552,7 +553,9 @@ func (d *Downloader) processTorrentDownload(ctx context.Context, entry *storage.
 	if err := p.Wait(); err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
-	d.completeEntry(entry)
+	if err := d.completeEntry(entry); err != nil {
+		return err
+	}
 	d.logger.Info().Msgf("Downloaded all files for %s", entry.Name)
 	return nil
 }
@@ -665,7 +668,9 @@ func (d *Downloader) processUsenetDownload(ctx context.Context, entry *storage.E
 		return fmt.Errorf("NZB download failed: %w", err)
 	}
 
-	d.completeEntry(entry)
+	if err := d.completeEntry(entry); err != nil {
+		return err
+	}
 	d.logger.Info().Msgf("Downloaded all NZB files for %s", entry.Name)
 	return nil
 }

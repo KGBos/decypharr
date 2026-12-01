@@ -1,9 +1,7 @@
 package manager
 
 import (
-	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -47,10 +45,11 @@ func (m *Manager) restoreActiveDownloadJobs() {
 			_ = m.queue.Update(entry)
 			continue
 		}
-		if job.DebridTorrent == nil && job.NZBMeta == nil {
-			entry.Status = debridTypes.TorrentStatusQueued
+		entry.Status = debridTypes.TorrentStatusQueued
+		if err := m.queue.Update(entry); err != nil {
+			m.logger.Error().Err(err).Str("entry_id", entry.InfoHash).Msg("Failed to save restored job")
+			continue
 		}
-		_ = m.queue.Update(entry)
 		if err := m.SubmitJob(job); err != nil {
 			if m.ctx.Err() != nil {
 				return
@@ -114,55 +113,7 @@ func (m *Manager) rebuildQueuedNZBJob(entry *storage.Entry) (*Job, error) {
 	if m.usenet == nil {
 		return nil, fmt.Errorf("usenet is not configured")
 	}
-	sourcePath := entry.Magnet
-	if meta, err := m.usenet.GetNZBHeader(entry.InfoHash); err == nil && meta != nil && meta.Path != "" {
-		sourcePath = meta.Path
-	}
-	content, err := os.ReadFile(sourcePath)
-	if err != nil {
-		return nil, err
-	}
-
-	name := entry.OriginalFilename
-	if name == "" {
-		name = entry.Name
-	}
-	ctx, cancel := context.WithTimeout(m.ctx, m.usenetTimeout)
-	defer cancel()
-	meta, groups, err := m.usenet.ParseWithID(ctx, entry.InfoHash, name, content, entry.Category)
-	if err != nil {
-		return nil, fmt.Errorf("usenet parse failed: %w", err)
-	}
-	if entry.Magnet != "" && sourcePath == entry.Magnet {
-		m.usenet.RemoveStagedNZB(entry.Magnet)
-	}
-
-	entry.Magnet = ""
-	entry.Name = meta.Name
-	entry.OriginalFilename = meta.Name
-	entry.Size = meta.TotalSize
-	entry.Bytes = meta.TotalSize
-	entry.Status = debridTypes.TorrentStatusDownloading
-	entry.ActiveProvider = "usenet"
-	_ = entry.AddUsenetProvider(meta)
-
-	req := NewNZBRequest(
-		meta.Name,
-		downloadFolderForEntry(config.Get().DownloadFolder, entry),
-		content,
-		m.arr.GetOrCreate(entry.Category),
-		entry.Action,
-		entry.CallbackURL,
-		ImportTypeSABnzbd,
-		entry.SkipMultiSeason,
-	)
-	req.Id = entry.InfoHash
-	job := NewJob(JobTypeNZB, req)
-	job.ID = entry.InfoHash
-	job.Entry = entry
-	job.NZBMeta = meta
-	job.NZBGroups = groups
-	return job, nil
+	return &Job{ID: entry.InfoHash, Type: JobTypeNZB, Entry: entry}, nil
 }
 
 func downloadFolderForEntry(fallback string, entry *storage.Entry) string {

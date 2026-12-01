@@ -184,3 +184,53 @@ func TestShutdownResumesInterruptedSymlinks(t *testing.T) {
 		})
 	}
 }
+
+func TestSeasonPackRemainsIncompleteWhenOneSeasonFails(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	cfg := config.Get()
+	store, err := storage.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	m := &Manager{
+		config: cfg, queue: newQueue(store, ""), logger: zerolog.Nop(),
+		Notifications: notifications.New(&cfg.Notifications, zerolog.Nop()),
+	}
+	d := NewDownloadManager(m)
+	parent := &storage.Entry{
+		InfoHash: "0123456789012345678901234567890123456789", Name: "Show.S01-S02",
+		Protocol: config.ProtocolTorrent, State: storage.EntryStateDownloading,
+		Action: config.DownloadActionSymlink, SavePath: t.TempDir(),
+		Files: map[string]*storage.File{
+			"Show.S01E01.mkv": {Name: "Show.S01E01.mkv"},
+			"Show.S02E01.mkv": {Name: "Show.S02E01.mkv"},
+		},
+	}
+	if err := m.queue.Add(parent); err != nil {
+		t.Fatal(err)
+	}
+	found, seasons := d.detectMultiSeason(parent)
+	if !found {
+		t.Fatal("season pack was not detected")
+	}
+	for _, season := range convertToMultiSeason(parent, seasons) {
+		if season.Files["Show.S01E01.mkv"] != nil {
+			season.MarkAsCompleted(season.DownloadPath())
+			if err := m.queue.Add(season); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(season.DownloadPath(), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.download(t.Context(), parent); err == nil {
+		t.Fatal("a season failed but the pack reported success")
+	}
+	saved, err := m.queue.GetTorrent(parent.InfoHash)
+	if err != nil || saved.IsComplete {
+		t.Fatalf("saved pack = %#v, error = %v", saved, err)
+	}
+}

@@ -59,18 +59,19 @@ func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
 		logger: zerolog.Nop(),
 	}
 	received := make(chan *Job, 1)
-	release := make(chan struct{}, 1)
+	release := make(chan *Job, 1)
 	processed := make(chan struct{}, 1)
 	m.jobQueue = NewJobQueue(t.Context(), 1, func(ctx context.Context, job *Job) {
 		received <- job
-		<-release
-		m.processJob(ctx, job)
+		if queued := <-release; queued != nil {
+			m.processJob(ctx, queued)
+		}
 		processed <- struct{}{}
 	})
 	t.Cleanup(m.jobQueue.Close)
 	t.Cleanup(func() {
 		select {
-		case release <- struct{}{}:
+		case release <- nil:
 		default:
 		}
 	})
@@ -110,14 +111,19 @@ func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
 
 	select {
 	case job := <-received:
-		if job.Entry == nil || job.Entry.InfoHash != entry.InfoHash || job.NZBMeta != nil || job.NZBGroups != nil {
+		if job.Entry == nil || job.Entry.InfoHash != entry.InfoHash || len(job.Request.NZBContent) != 0 {
 			t.Fatalf("queued job parsed synchronously: %#v", job)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("NZB job was not submitted")
 	}
 
-	release <- struct{}{}
+	restored, err := m.rebuildQueuedNZBJob(entry)
+	if err != nil || restored.Request != nil || restored.Entry.Magnet != entry.Magnet {
+		t.Fatalf("restored job must carry only its saved entry and source path: %v, %v", restored, err)
+	}
+
+	release <- restored
 	select {
 	case <-processed:
 	case <-time.After(time.Second):
