@@ -307,3 +307,57 @@ func TestFailureBackoffOutageAcrossKeysPausesEndpoint(t *testing.T) {
 		t.Fatalf("after recovery a new torrent waited %s", waited)
 	}
 }
+
+// Dead torrents met far apart are not an outage: their failures age out of the
+// outage evidence, so a later repeat failure cannot start a shared pause that
+// stalls a healthy torrent (review on #33).
+func TestFailureBackoffSpreadFailuresDoNotPauseEndpoint(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range FailureBackoffOutageKeys {
+		dead[fmt.Sprintf("t%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range FailureBackoffOutageKeys {
+		get(fmt.Sprintf("t%d", i))
+		clock.now = clock.now.Add(10 * time.Minute)
+	}
+	get("t0")
+	before := len(clock.slept)
+	if got := get("healthy"); got != http.StatusOK {
+		t.Fatalf("healthy status=%d", got)
+	}
+	if waited := clock.waitedSince(before); waited != 0 {
+		t.Fatalf("healthy torrent waited %s after failures spread over %s", waited, time.Duration(FailureBackoffOutageKeys)*10*time.Minute)
+	}
+}
+
+// An outage that persists past the window keeps escalating: the endpoint pause
+// holds every request, so evidence ages from the end of that pause, not from
+// the failure.
+func TestFailureBackoffSustainedOutageKeepsEscalating(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range 20 {
+		dead[fmt.Sprintf("t%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range FailureBackoffOutageKeys {
+		get(fmt.Sprintf("t%d", i))
+	}
+	// Each new torrent waits out the endpoint pause, then fails again; the
+	// pause floor doubles up to the 8s cap (floor 4s).
+	floors := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
+	for i, floor := range floors {
+		// Idle past the window after the previous pause ended.
+		clock.now = clock.now.Add(FailureBackoffOutageWindow / 2)
+		before := len(clock.slept)
+		get(fmt.Sprintf("t%d", FailureBackoffOutageKeys+i))
+		if waited := clock.waitedSince(before); waited != 0 {
+			t.Fatalf("step %d: torrent waited %s after the pause ended", i, waited)
+		}
+		before = len(clock.slept)
+		get(fmt.Sprintf("t%d", FailureBackoffOutageKeys+len(floors)+i))
+		if waited := clock.waitedSince(before); waited < floor {
+			t.Fatalf("step %d: new torrent waited %s, want at least %s", i, waited, floor)
+		}
+	}
+}
