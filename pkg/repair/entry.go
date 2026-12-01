@@ -21,20 +21,23 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 
 	h, _ := s.GetEntryHealth(c.name)
 	if h == nil {
-		h = &storage.EntryHealth{EntryName: c.name}
+		h = &storage.EntryHealth{EntryName: c.name, Status: storage.HealthUnknown}
 	}
-	previous := h.Status
-
-	h.PreviousStatus = previous
-	h.Status = storage.HealthRepairing
-	h.ActiveRunID = runID
-	h.Protocol = ""
-	r.saveHealth(h)
+	running := *h
+	running.PreviousStatus = h.Status
+	running.Status = storage.HealthRepairing
+	running.ActiveRunID = runID
+	running.Protocol = ""
+	r.saveHealth(&running)
 
 	names := orderedFilenames(c.item)
 	results := r.probeFiles(ctx, c, names, nzb, opts)
-	if autoRepair {
+	if autoRepair && ctx.Err() == nil {
 		r.autoHealResults(ctx, results, heal)
+	}
+	if ctx.Err() != nil {
+		r.saveHealth(h)
+		return nil
 	}
 
 	broken := r.brokenFiles(c, results)
