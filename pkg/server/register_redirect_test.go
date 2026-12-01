@@ -4,8 +4,11 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/sessions"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 )
@@ -114,4 +117,46 @@ func TestRegisterRedirects(t *testing.T) {
 	if w := serve(s, http.MethodPost, "/register", false); w.Code != http.StatusForbidden {
 		t.Errorf("token-only: POST /register = %d, want 403", w.Code)
 	}
+}
+
+func TestSetupAndSignInUnderURLBase(t *testing.T) {
+	config.Reset()
+	t.Cleanup(config.Reset)
+	config.SetConfigPath(t.TempDir())
+	t.Setenv("DECYPHARR_URL_BASE", "media")
+	cfg := config.Get()
+	if cfg.URLBase != "/media/" {
+		t.Fatalf("URL base = %q on first start", cfg.URLBase)
+	}
+	s := newTestServer(t)
+	s.urlBase = cfg.URLBase
+	s.cookie = sessions.NewCookieStore([]byte(cfg.SecretKey()))
+	router := chi.NewRouter()
+	router.Mount("/media", s.WebRoutes())
+	request := func(method, path, body string, status int, location string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		router.ServeHTTP(w, r)
+		if w.Code != status || w.Header().Get("Location") != location {
+			t.Fatalf("%s %s returned %d, location %q, want %d, %q", method, path, w.Code, w.Header().Get("Location"), status, location)
+		}
+		return w
+	}
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/setup")
+	setup := request("GET", "/media/setup", "", http.StatusOK, "")
+	if !strings.Contains(setup.Body.String(), "/media/assets/js/setup.js") {
+		t.Fatal("setup page did not use the asset base")
+	}
+	request("GET", "/media/assets/js/setup.js", "", http.StatusOK, "")
+	request("POST", "/media/api/setup/complete", "", http.StatusBadRequest, "")
+
+	cfg.DownloadFolder = t.TempDir()
+	cfg.Debrids = []config.Debrid{{Name: "realdebrid", APIKey: "key"}}
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/register")
+	request("GET", "/media/register", "", http.StatusOK, "")
+	request("POST", "/media/register", "username=admin&password=test-password&confirmPassword=test-password", http.StatusSeeOther, "/media/")
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/login")
+	request("POST", "/media/login", `{"username":"admin","password":"test-password"}`, http.StatusSeeOther, "/media/")
 }

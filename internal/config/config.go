@@ -341,7 +341,11 @@ func (c *Config) loadConfig() error {
 			if err := c.createConfig(); err != nil {
 				return fmt.Errorf("failed to create config file: %w", err)
 			}
-			return c.Save()
+			if err := c.Save(); err != nil {
+				return err
+			}
+			c.URLBase = normalizeURLBase(getEnv("URL_BASE"))
+			return nil
 		}
 		return fmt.Errorf("error reading config file: %w", err)
 	}
@@ -454,10 +458,7 @@ func (c *Config) SaveAuth(auth *Auth) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(c.AuthFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.WriteFile(c.AuthFile(), data, 0600); err != nil {
+	if err := writeConfigFile(c.AuthFile(), data); err != nil {
 		return err
 	}
 	c.Auth = &updated
@@ -617,16 +618,7 @@ func (c *Config) setDefaults() {
 	c.QueueCleanup.Rules = mergeQueueCleanupRules(c.QueueCleanup.Rules)
 
 	// Basic defaults
-	if c.URLBase == "" {
-		c.URLBase = "/"
-	}
-	// validate url base starts with /
-	if !strings.HasPrefix(c.URLBase, "/") {
-		c.URLBase = "/" + c.URLBase
-	}
-	if !strings.HasSuffix(c.URLBase, "/") {
-		c.URLBase += "/"
-	}
+	c.URLBase = normalizeURLBase(c.URLBase)
 
 	if c.Port == "" {
 		c.Port = DefaultPort
@@ -747,14 +739,36 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(c.JsonFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return writeConfigFile(c.JsonFile(), data)
+}
+
+// writeConfigFile keeps the previous file intact until its replacement is ready.
+func writeConfigFile(path string, data []byte) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.WriteFile(c.JsonFile(), data, 0600); err != nil {
-		fmt.Printf("Failed to write config file: %v\n", err)
+	file, err := os.CreateTemp(filepath.Dir(path), ".decypharr-config-*")
+	if err != nil {
 		return err
 	}
-	return nil
+	defer os.Remove(file.Name())
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func normalizeURLBase(value string) string {
+	if base := strings.Trim(value, "/"); base != "" {
+		return "/" + base + "/"
+	}
+	return "/"
 }
 
 // clearHotFields zeroes every field that can be applied at runtime without a
