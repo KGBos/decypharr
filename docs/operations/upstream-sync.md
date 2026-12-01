@@ -40,6 +40,12 @@ The Linux Go validation job runs the full suite, targeted race tests, vet, the p
 
 Removed the fork's TorBox submission mediator and the shared `/requestdl` budget with priority lanes (playback, background, probe), including the ffprobe probe-lane tagging from #27. The 429 throttle, circuit breaker, gate journal and negative cache stay. Upstream now dedupes queue imports (#440) and resolves CDN links once, which removes most of the traffic both layers were built to shape. The stable mtime fallback from #27 stays.
 
-Two protections from the removed layers are kept in smaller form (review on #30): uncached `createtorrent` calls are paced per API key at `torbox_uncached_create_rate` (default 45/hour, capped at TorBox's 60/hour uncached quota), and consecutive `/requestdl` 5xx responses pause that endpoint with a jittered exponential backoff (1s doubling, capped at `torbox_backoff_max`), cleared by the next success.
+Two protections from the removed layers are kept in smaller form (review on #30): uncached `createtorrent` calls are paced per API key at `torbox_uncached_create_rate` (default 45/hour, capped at TorBox's 60/hour uncached quota), and consecutive `/requestdl` 5xx responses pause later requests with a jittered exponential backoff (1s doubling, capped at `torbox_backoff_max`).
+
+The `/requestdl` pause is keyed on `torrent_id` (#33), because a dead torrent answers `500 DATABASE_ERROR` on every request and must not stall healthy reads (KGBos/liteflix#1091):
+
+- A 5xx pauses only later requests for the same torrent.
+- The whole endpoint pauses only when 4 distinct torrents fail within one minute with no success between them. That minute is counted from each failure, or from the end of the endpoint pause if later, so a sustained outage keeps escalating. Failures spread further apart never add up to an outage.
+- A successful resolution clears its own torrent's pause and the endpoint-wide pause and evidence. It does not clear another torrent's pause.
 
 Config keys these features read are now ignored: `requestdl_budget`, `requestdl_ramp_seconds`, `requestdl_freeze_max`, `torbox_submission_enabled`, `torbox_cached_check_rate`, `torbox_max_queue_depth`, `torbox_mediator_ramp_seconds`, `torbox_queue_journal_path`. Unknown keys still load.

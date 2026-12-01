@@ -2,6 +2,7 @@ package request
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -48,7 +49,7 @@ func TestFailureBackoffPausesOnlyMatchingEndpointAfter5xx(t *testing.T) {
 	b := NewThrottle(3, time.Minute, 5*time.Minute, zerolog.Nop())
 	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
 	clock.install(b)
-	b.UseFailureBackoff(func(r *http.Request) bool { return r.URL.Path == "/requestdl" }, 4*time.Second)
+	b.UseFailureBackoff(func(r *http.Request) (string, bool) { return "", r.URL.Path == "/requestdl" }, 4*time.Second)
 	c := New(WithThrottle(b), WithMaxRetries(0))
 	get := func(path string) int {
 		t.Helper()
@@ -108,7 +109,7 @@ func TestFailureBackoffGivesUpWithCallerContext(t *testing.T) {
 	}))
 	defer server.Close()
 	b := NewThrottle(3, time.Minute, 5*time.Minute, zerolog.Nop())
-	b.UseFailureBackoff(func(*http.Request) bool { return true }, time.Minute)
+	b.UseFailureBackoff(func(*http.Request) (string, bool) { return "", true }, time.Minute)
 	c := New(WithThrottle(b), WithMaxRetries(0))
 	// Three failures push the pause well past the caller's deadline below.
 	for range 3 {
@@ -150,9 +151,9 @@ func TestFailureBackoffHoldsRequestQueuedWhen5xxArrives(t *testing.T) {
 	clock.install(b)
 	prechecked := make(chan struct{})
 	var once sync.Once
-	b.UseFailureBackoff(func(*http.Request) bool {
+	b.UseFailureBackoff(func(*http.Request) (string, bool) {
 		once.Do(func() { close(prechecked) })
-		return true
+		return "", true
 	}, time.Minute)
 	c := New(WithThrottle(b), WithMaxRetries(0))
 
@@ -183,5 +184,180 @@ func TestFailureBackoffHoldsRequestQueuedWhen5xxArrives(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("wire calls=%d, want 1", calls.Load())
+	}
+}
+
+// keyedBackoff returns a throttle whose 5xx pause is keyed on the "id" query
+// parameter, a fake clock, and a client against a server that fails every id
+// in dead and succeeds otherwise.
+func keyedBackoff(t *testing.T, dead map[string]bool) (*fakeClock, func(id string) int) {
+	t.Helper()
+	config.SetConfigPath(t.TempDir())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if dead[r.URL.Query().Get("id")] {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	b := NewThrottle(3, time.Minute, 5*time.Minute, zerolog.Nop())
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	clock.install(b)
+	b.UseFailureBackoff(func(r *http.Request) (string, bool) { return r.URL.Query().Get("id"), true }, 8*time.Second)
+	c := New(WithThrottle(b), WithMaxRetries(0))
+	return clock, func(id string) int {
+		t.Helper()
+		resp, err := c.Get(server.URL + "/requestdl?id=" + id)
+		if err != nil {
+			return http.StatusInternalServerError
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+}
+
+func (c *fakeClock) waitedSince(before int) time.Duration {
+	var waited time.Duration
+	for _, d := range c.slept[before:] {
+		waited += d
+	}
+	return waited
+}
+
+// A torrent that answers 500 on every request (TorBox DATABASE_ERROR for a
+// dead torrent) pauses only its own requests; a healthy torrent's request is
+// not delayed (KGBos/liteflix#1091).
+func TestFailureBackoffDeadKeyDoesNotDelayOtherKeys(t *testing.T) {
+	clock, get := keyedBackoff(t, map[string]bool{"dead": true})
+	for i := range 5 {
+		if got := get("dead"); got != http.StatusInternalServerError {
+			t.Fatalf("dead call %d status=%d", i, got)
+		}
+	}
+	if waited := clock.waitedSince(0); waited < 500*time.Millisecond {
+		t.Fatalf("dead torrent's own retries waited only %s", waited)
+	}
+	before := len(clock.slept)
+	if got := get("healthy"); got != http.StatusOK {
+		t.Fatalf("healthy status=%d", got)
+	}
+	if waited := clock.waitedSince(before); waited != 0 {
+		t.Fatalf("healthy torrent waited %s behind a dead torrent", waited)
+	}
+	// The healthy success does not clear the dead torrent's own pause.
+	before = len(clock.slept)
+	get("dead")
+	if waited := clock.waitedSince(before); waited == 0 {
+		t.Fatal("dead torrent's pause was cleared by another torrent's success")
+	}
+}
+
+// Many dead torrents interleaved with healthy reads (a library with ~120 dead
+// TorBox torrents) never declare an endpoint outage.
+func TestFailureBackoffDeadKeysAmongHealthyReadsDoNotPauseEndpoint(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range 20 {
+		dead[fmt.Sprintf("dead%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range 20 {
+		get(fmt.Sprintf("dead%d", i))
+		before := len(clock.slept)
+		if got := get(fmt.Sprintf("healthy%d", i)); got != http.StatusOK {
+			t.Fatalf("healthy%d status=%d", i, got)
+		}
+		if waited := clock.waitedSince(before); waited != 0 {
+			t.Fatalf("healthy%d waited %s", i, waited)
+		}
+	}
+}
+
+// 5xx across many different torrents with no success between them is an
+// endpoint outage: a request for a torrent that never failed still pauses,
+// and a success ends the outage.
+func TestFailureBackoffOutageAcrossKeysPausesEndpoint(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range FailureBackoffOutageKeys + 1 {
+		dead[fmt.Sprintf("t%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range FailureBackoffOutageKeys - 1 {
+		get(fmt.Sprintf("t%d", i))
+	}
+	// Below the threshold a new torrent is not delayed.
+	before := len(clock.slept)
+	get(fmt.Sprintf("t%d", FailureBackoffOutageKeys-1))
+	if waited := clock.waitedSince(before); waited != 0 {
+		t.Fatalf("new torrent waited %s below the outage threshold", waited)
+	}
+	// That failure reached the threshold: the next new torrent pauses.
+	before = len(clock.slept)
+	get(fmt.Sprintf("t%d", FailureBackoffOutageKeys))
+	if waited := clock.waitedSince(before); waited < 500*time.Millisecond {
+		t.Fatalf("new torrent during an outage waited only %s", waited)
+	}
+	// A success clears the outage; the next new torrent goes straight out.
+	get("recovered")
+	before = len(clock.slept)
+	if got := get("other"); got != http.StatusOK {
+		t.Fatalf("after recovery status=%d", got)
+	}
+	if waited := clock.waitedSince(before); waited != 0 {
+		t.Fatalf("after recovery a new torrent waited %s", waited)
+	}
+}
+
+// Dead torrents met far apart are not an outage: their failures age out of the
+// outage evidence, so a later repeat failure cannot start a shared pause that
+// stalls a healthy torrent (review on #33).
+func TestFailureBackoffSpreadFailuresDoNotPauseEndpoint(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range FailureBackoffOutageKeys {
+		dead[fmt.Sprintf("t%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range FailureBackoffOutageKeys {
+		get(fmt.Sprintf("t%d", i))
+		clock.now = clock.now.Add(10 * time.Minute)
+	}
+	get("t0")
+	before := len(clock.slept)
+	if got := get("healthy"); got != http.StatusOK {
+		t.Fatalf("healthy status=%d", got)
+	}
+	if waited := clock.waitedSince(before); waited != 0 {
+		t.Fatalf("healthy torrent waited %s after failures spread over %s", waited, time.Duration(FailureBackoffOutageKeys)*10*time.Minute)
+	}
+}
+
+// An outage that persists past the window keeps escalating: the endpoint pause
+// holds every request, so evidence ages from the end of that pause, not from
+// the failure.
+func TestFailureBackoffSustainedOutageKeepsEscalating(t *testing.T) {
+	dead := map[string]bool{}
+	for i := range 20 {
+		dead[fmt.Sprintf("t%d", i)] = true
+	}
+	clock, get := keyedBackoff(t, dead)
+	for i := range FailureBackoffOutageKeys {
+		get(fmt.Sprintf("t%d", i))
+	}
+	// Each new torrent waits out the endpoint pause, then fails again; the
+	// pause floor doubles up to the 8s cap (floor 4s).
+	floors := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second}
+	for i, floor := range floors {
+		// Idle past the window after the previous pause ended.
+		clock.now = clock.now.Add(FailureBackoffOutageWindow / 2)
+		before := len(clock.slept)
+		get(fmt.Sprintf("t%d", FailureBackoffOutageKeys+i))
+		if waited := clock.waitedSince(before); waited != 0 {
+			t.Fatalf("step %d: torrent waited %s after the pause ended", i, waited)
+		}
+		before = len(clock.slept)
+		get(fmt.Sprintf("t%d", FailureBackoffOutageKeys+len(floors)+i))
+		if waited := clock.waitedSince(before); waited < floor {
+			t.Fatalf("step %d: new torrent waited %s, want at least %s", i, waited, floor)
+		}
 	}
 }
