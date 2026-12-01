@@ -1,6 +1,7 @@
 package torbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -154,5 +155,33 @@ func TestRequestdlDeadTorrentDoesNotDelayHealthyTorrent(t *testing.T) {
 	}
 	if deadCalls.Load() != 2 || healthyCalls.Load() != 1 {
 		t.Fatalf("wire calls dead=%d healthy=%d, want 2 and 1", deadCalls.Load(), healthyCalls.Load())
+	}
+}
+
+// A /requestdl failure names its torrent in the log, so an operator or the
+// LiteFlix torbox-429-watchdog can tell one dead torrent failing repeatedly
+// from many torrents failing at once. The token never appears.
+func TestRequestdlFailureLogsTorrentID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	var buf bytes.Buffer
+	tb.logger = zerolog.New(&buf)
+	file := &types.File{Id: "2", Link: "torbox://41/2", Name: "dead"}
+
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "41", file); err == nil {
+		t.Fatal("dead torrent resolved against a 500")
+	}
+	got := buf.String()
+	for _, want := range []string{`"message":"TorBox requestdl failed"`, `"http_status":500`, `"provider_error_code":"DATABASE_ERROR"`, `"torrent_id":"41"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log %q missing %s", got, want)
+		}
+	}
+	if strings.Contains(got, "token") {
+		t.Fatalf("log %q mentions the token", got)
 	}
 }

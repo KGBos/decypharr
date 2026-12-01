@@ -540,7 +540,7 @@ func (tb *Torbox) executeCheckCached(ctx context.Context, hashes []string) (map[
 			return result, fmt.Errorf("check availability: HTTP %d", resp.StatusCode)
 		}
 		if !res.Success {
-			return result, tb.requestdlFailureResponse(resp.StatusCode, res.Error)
+			return result, tb.requestdlFailureResponse(resp.StatusCode, res.Error, "")
 		}
 		cached := make(map[string]bool)
 		if res.Data != nil {
@@ -1088,14 +1088,14 @@ func (tb *Torbox) resolveDownloadLink(ctx context.Context, account *account.Acco
 		return types.DownloadLink{}, &request.ThrottleError{RetryAfter: tb.throttle.Remaining()}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return types.DownloadLink{}, tb.requestdlFailure(resp)
+		return types.DownloadLink{}, tb.requestdlFailure(resp, id)
 	}
 	var result DownloadLinksResponse
 	if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return types.DownloadLink{}, fmt.Errorf("torbox requestdl response: %w", err)
 	}
 	if !result.Success || result.Data == nil || *result.Data == "" {
-		return types.DownloadLink{}, tb.requestdlFailureResponse(resp.StatusCode, result.Error)
+		return types.DownloadLink{}, tb.requestdlFailureResponse(resp.StatusCode, result.Error, id)
 	}
 	expiry := 3 * time.Hour
 	if tb.autoExpiresLinksAfter > 0 && tb.autoExpiresLinksAfter < expiry {
@@ -1123,17 +1123,27 @@ func torboxCode(providerError any) string {
 	return code
 }
 
-func (tb *Torbox) requestdlFailure(resp *http.Response) error {
+func (tb *Torbox) requestdlFailure(resp *http.Response, torrentID string) error {
 	var result struct {
 		Error any `json:"error"`
 	}
 	_ = json.ConfigDefault.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result)
-	return tb.requestdlFailureResponse(resp.StatusCode, result.Error)
+	return tb.requestdlFailureResponse(resp.StatusCode, result.Error, torrentID)
 }
 
-func (tb *Torbox) requestdlFailureResponse(status int, providerError any) error {
+// requestdlFailureResponse logs and returns a provider failure. torrentID is
+// the TorBox torrent the call was for, or "" when the call has none. It is a
+// numeric provider id, safe to log, and lets an operator (or the
+// torbox-429-watchdog) tell one dead torrent failing repeatedly from many
+// torrents failing at once, the same distinction the per-torrent 5xx pause
+// makes.
+func (tb *Torbox) requestdlFailureResponse(status int, providerError any, torrentID string) error {
 	code := torboxCode(providerError)
-	tb.logger.Warn().Int("http_status", status).Str("provider_error_code", code).Msg("TorBox requestdl failed")
+	ev := tb.logger.Warn().Int("http_status", status).Str("provider_error_code", code)
+	if torrentID != "" {
+		ev = ev.Str("torrent_id", torrentID)
+	}
+	ev.Msg("TorBox requestdl failed")
 	return fmt.Errorf("torbox requestdl failed: HTTP %d provider_error_code=%s", status, code)
 }
 
