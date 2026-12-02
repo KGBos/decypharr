@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 )
 
@@ -52,5 +54,71 @@ func TestWriteConfigFileFallsBackToInPlaceWrite(t *testing.T) {
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
 		t.Fatalf("saved data = %q, error = %v", data, err)
+	}
+}
+
+func TestWriteConfigFileKeepsExistingOnWriteError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A write failure on the temp file must not trigger an in-place fallback.
+	tmp, err := os.CreateTemp(dir, ".decypharr-config-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpName := tmp.Name()
+	t.Cleanup(func() { _ = os.Remove(tmpName) })
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if fallback, err := writeAndRenameConfigFile(tmp, path, []byte("new")); err == nil || fallback {
+		t.Fatalf("write failure returned fallback=%v, err=%v, want fallback=false and error", fallback, err)
+	}
+
+	// Non-fallback replace errors must leave the existing file untouched.
+	err = writeConfigFileWith(path, []byte("new"), func(string, []byte) (bool, error) {
+		return false, syscall.ENOSPC
+	})
+	if !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("writeConfigFileWith = %v, want ENOSPC", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "old" {
+		t.Fatalf("existing config was modified after write error: data = %q, err = %v", data, err)
+	}
+
+	// Mount/rename errors (such as EBUSY on a single-file bind mount) still fall back.
+	err = writeConfigFileWith(path, []byte("new"), func(string, []byte) (bool, error) {
+		return true, syscall.EBUSY
+	})
+	if err != nil {
+		t.Fatalf("bind-mount fallback failed: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new" {
+		t.Fatalf("saved data = %q, error = %v", data, err)
+	}
+}
+
+func TestCanFallbackConfigWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"permission", os.ErrPermission, true},
+		{"busy", syscall.EBUSY, true},
+		{"cross-device", syscall.EXDEV, true},
+		{"read-only fs", syscall.EROFS, true},
+		{"no space", syscall.ENOSPC, false},
+		{"io error", syscall.EIO, false},
+		{"not exist", os.ErrNotExist, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canFallbackConfigWrite(tc.err); got != tc.want {
+				t.Fatalf("canFallbackConfigWrite(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
