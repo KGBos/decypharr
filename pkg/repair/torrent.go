@@ -30,16 +30,18 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 		return result
 	}
 	link := linkOf(entry, name)
-	if link == "" {
-		result.broken = true
-		result.reason = "missing_provider_link"
-		return result
-	}
 	if isTorBox {
 		// TorBox identifies a torrent by its placement ID, not by a file link,
 		// so CheckFile takes that ID in the link argument. Keep the file link
 		// only when the placement carries no ID.
-		link = cmp.Or(entry.GetActiveProvider().ID, link)
+		if placement := entry.GetActiveProvider(); placement != nil {
+			link = cmp.Or(placement.ID, link)
+		}
+	}
+	if link == "" {
+		result.broken = true
+		result.reason = "missing_provider_link"
+		return result
 	}
 	if err := client.CheckFile(ctx, file.InfoHash, link); err == nil {
 		result.healthy = true

@@ -344,7 +344,9 @@ func (c *Config) loadConfig() error {
 			if err := c.Save(); err != nil {
 				return err
 			}
-			c.URLBase = normalizeURLBase(getEnv("URL_BASE"))
+			// Environment overrides apply from the first start, not only after
+			// the file exists. They stay out of the file just written.
+			c.applyEnvOverrides()
 			return nil
 		}
 		return fmt.Errorf("error reading config file: %w", err)
@@ -743,12 +745,25 @@ func (c *Config) Save() error {
 }
 
 // writeConfigFile keeps the previous file intact until its replacement is ready.
+// When the file cannot be replaced (a single-file bind mount, or a directory
+// the process cannot write), it falls back to rewriting the file in place.
 func writeConfigFile(path string, data []byte) error {
 	if target, err := filepath.EvalSymlinks(path); err == nil {
 		path = target
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	replaceErr := replaceConfigFile(path, data)
+	if replaceErr == nil {
+		return nil
+	}
+	if err := writeConfigFileInPlace(path, data); err != nil {
+		return errors.Join(replaceErr, err)
+	}
+	return nil
+}
+
+func replaceConfigFile(path string, data []byte) error {
 	file, err := os.CreateTemp(filepath.Dir(path), ".decypharr-config-*")
 	if err != nil {
 		return err
@@ -762,6 +777,13 @@ func writeConfigFile(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(file.Name(), path)
+}
+
+func writeConfigFileInPlace(path string, data []byte) error {
+	if err := os.Chmod(path, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
 }
 
 func normalizeURLBase(value string) string {

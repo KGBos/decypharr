@@ -32,10 +32,13 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 
 	names := orderedFilenames(c.item)
 	results := r.probeFiles(ctx, c, names, nzb, opts)
-	if autoRepair && ctx.Err() == nil {
+	// Decide once whether the probe finished. A cancel that lands during
+	// auto-heal must not discard a verdict the heal already acted on.
+	interrupted := ctx.Err() != nil
+	if autoRepair && !interrupted {
 		r.autoHealResults(ctx, results, heal)
 	}
-	if ctx.Err() != nil {
+	if interrupted {
 		// The probe was interrupted, so its results are not a verdict. Write
 		// back the record sampled before the probe: that clears the
 		// HealthRepairing marker and ActiveRunID while leaving LastCheckedAt
@@ -60,9 +63,7 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 	h.DirtyReason = ""
 	h.ActiveRunID = ""
 	h.PreviousStatus = ""
-	if proto := firstProtocol(results); proto != "" {
-		h.Protocol = proto
-	}
+	h.Protocol = firstProtocol(results)
 	switch final {
 	case storage.HealthHealthy:
 		h.LastOKAt = h.LastCheckedAt

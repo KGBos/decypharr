@@ -70,12 +70,15 @@ func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.Fil
 	maxSidecar := cfg.Strm.SidecarMaxBytes()
 
 	var videos, sidecars []*storage.File
+	// Paths are counted case-folded: on a case-insensitive filesystem
+	// "Movie.strm" and "movie.strm" are the same file.
 	paths := make(map[string]int)
+	key := strings.ToLower
 	for _, f := range entry.GetActiveFiles() {
 		switch {
 		case utils.IsVideoFile(f.Name):
 			videos = append(videos, f)
-			paths[filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension))]++
+			paths[key(filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension)))]++
 		case cfg.Strm.SidecarsEnabled() && IsSidecar(f.Name) && f.Size > 0 && f.Size <= maxSidecar:
 			sidecars = append(sidecars, f)
 		}
@@ -84,12 +87,12 @@ func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.Fil
 	targets := make([]strmTarget, 0, len(videos))
 	for _, f := range videos {
 		path := filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension))
-		if paths[path] > 1 {
+		if paths[key(path)] > 1 {
 			path = filepath.Join(dir, FileName(f.Name, true))
-			for i := 1; paths[path] != 0; i++ {
+			for i := 1; paths[key(path)] != 0; i++ {
 				path = filepath.Join(dir, fmt.Sprintf("%s.%d.strm", f.Name, i))
 			}
-			paths[path] = 1
+			paths[key(path)] = 1
 		}
 		targets = append(targets, strmTarget{
 			path:    path,

@@ -292,3 +292,20 @@ func TestStrmSweepKeepsAllVideosWithCollidingNames(t *testing.T) {
 		t.Fatalf("old ambiguous shortcut still exists: %v", err)
 	}
 }
+
+func TestStrmTargetsDifferBeyondCase(t *testing.T) {
+	m := newTestReconciler(t)
+	entry := addStrmTestEntry(t, m, strings.Repeat("cd", 20), "Movie", "Movie.mkv", "movie.mp4")
+	targets, _ := m.desired(entry)
+	seen := make(map[string]bool)
+	for _, target := range targets {
+		folded := strings.ToLower(target.path)
+		if seen[folded] {
+			t.Fatalf("two shortcuts share %s on a case-insensitive filesystem: %+v", target.path, targets)
+		}
+		seen[folded] = true
+	}
+	if len(targets) != 2 {
+		t.Fatalf("targets = %+v, want one per video", targets)
+	}
+}
