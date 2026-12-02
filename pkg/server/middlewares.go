@@ -92,9 +92,14 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := config.Get()
 
+		// These are the only routes the wizard needs: it renders at /setup,
+		// loads its assets and /version, reads /api/config and posts
+		// /api/setup/complete. Anything else (including /login and /register)
+		// waits for setup, so a half-configured instance never exposes the app.
 		path := s.routePath(r.URL.Path)
-		if path == "/setup" || path == "/version" || path == "/api/config" ||
-			path == "/api/setup/complete" ||
+		exact := strings.TrimSuffix(path, "/")
+		if exact == "/setup" || exact == "/version" || exact == "/api/config" ||
+			exact == "/api/setup/complete" ||
 			strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/images/") {
 			next.ServeHTTP(w, r)
 			return

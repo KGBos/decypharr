@@ -92,9 +92,17 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 	stagedPath := entry.Magnet
 	sourcePath := stagedPath
 	if job.Request == nil {
+		// A restored job has no request, so the bytes come from disk. Parsing
+		// saves <id>.nzb before it clears entry.Magnet, so a job interrupted
+		// after the parse still finds its source there.
 		if meta, err := m.usenet.GetNZBHeader(entry.InfoHash); err == nil && meta != nil && meta.Path != "" {
 			sourcePath = meta.Path
 		}
+	}
+	if sourcePath == "" {
+		// Neither the staged copy nor the stored .nzb survived. There is
+		// nothing left to parse; fail with the reason instead of reading "".
+		return fmt.Errorf("queued NZB %q has no staged or stored source to parse", entry.InfoHash)
 	}
 	content, err := os.ReadFile(sourcePath)
 	if err != nil {
@@ -128,7 +136,11 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 	if err := m.queue.Update(entry); err != nil {
 		return fmt.Errorf("update queued NZB: %w", err)
 	}
-	if stagedPath == sourcePath && stagedPath != meta.Path {
+	// The staged copy is a queue-time artifact, not the parsed source: drop it
+	// once parsing has saved its own <id>.nzb (meta.Path), whichever path this
+	// job read from. Comparing against sourcePath would leave it orphaned on a
+	// restored job, which reads meta.Path instead.
+	if stagedPath != "" && stagedPath != meta.Path {
 		m.usenet.RemoveStagedNZB(stagedPath)
 	}
 	if job.Request != nil {

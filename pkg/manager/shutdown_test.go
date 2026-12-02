@@ -233,4 +233,15 @@ func TestSeasonPackRemainsIncompleteWhenOneSeasonFails(t *testing.T) {
 	if err != nil || saved.IsComplete {
 		t.Fatalf("saved pack = %#v, error = %v", saved, err)
 	}
+	// A failed season fails the pack, not its siblings: the season that was
+	// already complete must stay complete so a retry skips it.
+	for _, season := range convertToMultiSeason(parent, seasons) {
+		if season.Files["Show.S01E01.mkv"] == nil {
+			continue
+		}
+		completed, err := m.queue.GetTorrent(season.InfoHash)
+		if err != nil || !completed.IsComplete {
+			t.Fatalf("completed season was rolled back: %#v, error = %v", completed, err)
+		}
+	}
 }

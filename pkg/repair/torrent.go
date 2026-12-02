@@ -36,6 +36,9 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 		return result
 	}
 	if isTorBox {
+		// TorBox identifies a torrent by its placement ID, not by a file link,
+		// so CheckFile takes that ID in the link argument. Keep the file link
+		// only when the placement carries no ID.
 		link = cmp.Or(entry.GetActiveProvider().ID, link)
 	}
 	if err := client.CheckFile(ctx, file.InfoHash, link); err == nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,7 +16,8 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
-func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
+func newNZBTestManager(t *testing.T) *Manager {
+	t.Helper()
 	oldPath := config.GetMainPath()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(func() { config.SetConfigPath(oldPath) })
@@ -53,11 +55,15 @@ func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
 		}
 	})
 
-	m := &Manager{
+	return &Manager{
 		usenet: usenetClient,
 		queue:  newQueue(store, ""),
 		logger: zerolog.Nop(),
 	}
+}
+
+func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
+	m := newNZBTestManager(t)
 	received := make(chan *Job, 1)
 	release := make(chan *Job, 1)
 	processed := make(chan struct{}, 1)
@@ -140,4 +146,24 @@ func TestAddNewNZBQueuesBeforeNetworkParsing(t *testing.T) {
 func TestReportNZBAvailabilityIsSafeWhenHearsayDisabled(t *testing.T) {
 	m := &Manager{}
 	m.reportNZBAvailability("subject", true)
+}
+
+func TestRestoredNZBWithoutSourceFailsClearly(t *testing.T) {
+	m := newNZBTestManager(t)
+	// A restored entry persisted after its parse: the staged .queued copy is
+	// gone and no stored .nzb remains, so there is nothing to parse.
+	entry := &storage.Entry{
+		InfoHash: "0123456789012345678901234567890123456789",
+		Name:     "release.nzb",
+		Protocol: config.ProtocolNZB,
+		Status:   debridTypes.TorrentStatusQueued,
+		State:    storage.EntryStateDownloading,
+	}
+	if err := m.queue.Add(entry); err != nil {
+		t.Fatal(err)
+	}
+	err := m.processNZBJob(t.Context(), &Job{ID: entry.InfoHash, Type: JobTypeNZB, Entry: entry})
+	if err == nil || !strings.Contains(err.Error(), "no staged or stored source") {
+		t.Fatalf("restored NZB with no source = %v, want a clear missing-source error", err)
+	}
 }

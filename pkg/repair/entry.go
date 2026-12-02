@@ -36,6 +36,12 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 		r.autoHealResults(ctx, results, heal)
 	}
 	if ctx.Err() != nil {
+		// The probe was interrupted, so its results are not a verdict. Write
+		// back the record sampled before the probe: that clears the
+		// HealthRepairing marker and ActiveRunID while leaving LastCheckedAt
+		// and NextCheckDueAt alone, so the entry stays due for a retry instead
+		// of being judged on a partial run. With no prior record this persists
+		// an empty HealthUnknown, which is also the pre-probe state.
 		r.saveHealth(h)
 		return nil
 	}

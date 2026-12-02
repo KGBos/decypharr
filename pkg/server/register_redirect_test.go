@@ -119,6 +119,60 @@ func TestRegisterRedirects(t *testing.T) {
 	}
 }
 
+func TestSetupRedirectAllowListUnderURLBase(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	t.Setenv("DECYPHARR_URL_BASE", "media")
+	cfg := config.Get()
+	if err := cfg.SetupComplete(); err == nil {
+		t.Fatal("fresh install reports setup complete")
+	}
+
+	s := newTestServer(t)
+	s.urlBase = cfg.URLBase
+	reached := false
+	next := s.setupRedirectMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	serve := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		reached = false
+		w := httptest.NewRecorder()
+		next.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+
+	// The wizard and everything it loads stays reachable under the URL base.
+	for _, path := range []string{
+		"/media/setup",
+		"/media/setup/",
+		"/media/version",
+		"/media/api/config",
+		"/media/api/setup/complete",
+		"/media/assets/js/setup.js",
+		"/media/images/favicon/favicon-32x32.png",
+	} {
+		if w := serve(http.MethodGet, path); w.Code != http.StatusOK || !reached {
+			t.Errorf("GET %s = %d, reached=%v, want the setup allow-list to pass it through", path, w.Code, reached)
+		}
+	}
+
+	// Everything else waits for setup. API calls get JSON, pages redirect, and
+	// neither leaves the URL base out of the destination.
+	if w := serve(http.MethodGet, "/media/api/torrents"); w.Code != http.StatusServiceUnavailable || reached {
+		t.Errorf("GET /media/api/torrents = %d, want 503", w.Code)
+	}
+	if w := serve(http.MethodGet, "/media/browse"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/media/setup" {
+		t.Errorf("GET /media/browse = %d %q, want 303 /media/setup", w.Code, w.Header().Get("Location"))
+	}
+	// Sign-in is unreachable before setup completes; the wizard comes first.
+	if w := serve(http.MethodPost, "/media/login"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/media/setup" {
+		t.Errorf("POST /media/login = %d %q, want 303 /media/setup", w.Code, w.Header().Get("Location"))
+	}
+}
+
 func TestSetupAndSignInUnderURLBase(t *testing.T) {
 	config.Reset()
 	t.Cleanup(config.Reset)

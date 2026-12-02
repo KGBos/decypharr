@@ -59,16 +59,19 @@ func TestNegativeCacheBasicGetPut(t *testing.T) {
 }
 
 func TestNegativeCacheTTL(t *testing.T) {
-	shortTTL := 20 * time.Millisecond
-	nc := NewNegativeCache(shortTTL, 100)
+	nc := NewNegativeCache(10*time.Minute, 100)
 
-	nc.Put("test_hash_ttl", "DOWNLOAD_NOT_CACHED", shortTTL)
+	nc.Put("test_hash_ttl", "DOWNLOAD_NOT_CACHED", 0)
 
 	if _, found := nc.Get("test_hash_ttl"); !found {
 		t.Fatal("expected cache hit before TTL expiry")
 	}
 
-	time.Sleep(30 * time.Millisecond)
+	// Expire the verdict in place instead of sleeping past a short TTL: a slow
+	// scheduler must not turn the "before expiry" check into a flake.
+	nc.mu.Lock()
+	nc.entries["test_hash_ttl"].ExpiresAt = time.Now().Add(-time.Second)
+	nc.mu.Unlock()
 
 	if _, found := nc.Get("test_hash_ttl"); found {
 		t.Fatal("expected cache miss after TTL expiry")
@@ -82,18 +85,22 @@ func TestNegativeCacheCapacityEviction(t *testing.T) {
 	maxCap := 3
 	nc := NewNegativeCache(10*time.Minute, maxCap)
 
-	nc.Put("hash1", "reason1", 0)
-	time.Sleep(1 * time.Millisecond)
-	nc.Put("hash2", "reason2", 0)
-	time.Sleep(1 * time.Millisecond)
-	nc.Put("hash3", "reason3", 0)
+	// Stamp insertion order explicitly. Sleeping between Puts relied on the
+	// wall clock advancing by at least a millisecond, which the scheduler does
+	// not guarantee.
+	base := time.Now().Add(-time.Hour)
+	for i, hash := range []string{"hash1", "hash2", "hash3"} {
+		nc.Put(hash, "reason", 0)
+		nc.mu.Lock()
+		nc.entries[hash].CachedAt = base.Add(time.Duration(i) * time.Second)
+		nc.mu.Unlock()
+	}
 
 	if nc.Len() != 3 {
 		t.Fatalf("expected len=3, got %d", nc.Len())
 	}
 
 	// Adding 4th item should evict oldest (hash1)
-	time.Sleep(1 * time.Millisecond)
 	nc.Put("hash4", "reason4", 0)
 
 	if nc.Len() != 3 {
