@@ -49,7 +49,7 @@ func (s *Server) SetupHandler(w http.ResponseWriter, r *http.Request) {
 	cfg := config.Get()
 
 	if err := cfg.SetupComplete(); err == nil {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+		http.Redirect(w, r, s.urlPath("/"), http.StatusSeeOther)
 		return
 	}
 	data := map[string]any{
@@ -288,7 +288,7 @@ func (s *Server) setupCompleteHandler(w http.ResponseWriter, r *http.Request) {
 	response := SetupWizardResponse{
 		Success:    true,
 		Message:    "Setup completed successfully! Restarting services...",
-		RedirectTo: "/",
+		RedirectTo: s.urlPath("/"),
 	}
 	if auth := cfg.GetAuth(); auth != nil && auth.TokenOnly {
 		response.APIToken = auth.APIToken

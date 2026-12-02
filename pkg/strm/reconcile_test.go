@@ -263,3 +263,49 @@ func TestStrmSweepPreservesEntryWithNoActiveFiles(t *testing.T) {
 		t.Fatalf("existing .strm changed: got %q, want %q", got, want)
 	}
 }
+
+func TestStrmSweepKeepsAllVideosWithCollidingNames(t *testing.T) {
+	m := newTestReconciler(t)
+	cfg := config.Get()
+	entry := addStrmTestEntry(t, m, strings.Repeat("ab", 20), "Movie", "Movie.mkv", "Movie.mp4", "Movie.mkv.mp4")
+	dir := entryDir(cfg, entry)
+	mustWrite(t, filepath.Join(dir, "Movie.strm"), FileURL(BaseURL(cfg), cfg.Strm.Secret, entry.InfoHash, entry.Files["Movie.mkv"].ID, "Movie.mkv"))
+	for i := range 2 {
+		report, err := m.Sweep(t.Context())
+		if err != nil || len(report.Errors) > 0 {
+			t.Fatalf("sweep %d: report = %+v, error = %v", i, report, err)
+		}
+		if i == 1 && (report.Written != 0 || report.Verified != 3) {
+			t.Fatalf("the second sweep did not converge: %+v", report)
+		}
+	}
+	for path, name := range map[string]string{
+		"Movie.mp4.strm": "Movie.mp4", "Movie.mkv.1.strm": "Movie.mkv", "Movie.mkv.strm": "Movie.mkv.mp4",
+	} {
+		content := mustRead(t, filepath.Join(dir, path))
+		hash, id, ok := ParseURL(content)
+		if !ok || hash != entry.InfoHash || id != entry.Files[name].ID {
+			t.Fatalf("%s does not point to %s", path, name)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Movie.strm")); !os.IsNotExist(err) {
+		t.Fatalf("old ambiguous shortcut still exists: %v", err)
+	}
+}
+
+func TestStrmTargetsDifferBeyondCase(t *testing.T) {
+	m := newTestReconciler(t)
+	entry := addStrmTestEntry(t, m, strings.Repeat("cd", 20), "Movie", "Movie.mkv", "movie.mp4")
+	targets, _ := m.desired(entry)
+	seen := make(map[string]bool)
+	for _, target := range targets {
+		folded := strings.ToLower(target.path)
+		if seen[folded] {
+			t.Fatalf("two shortcuts share %s on a case-insensitive filesystem: %+v", target.path, targets)
+		}
+		seen[folded] = true
+	}
+	if len(targets) != 2 {
+		t.Fatalf("targets = %+v, want one per video", targets)
+	}
+}

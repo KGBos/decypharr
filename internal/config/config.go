@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 
 	json "github.com/bytedance/sonic"
 )
@@ -341,7 +342,13 @@ func (c *Config) loadConfig() error {
 			if err := c.createConfig(); err != nil {
 				return fmt.Errorf("failed to create config file: %w", err)
 			}
-			return c.Save()
+			if err := c.Save(); err != nil {
+				return err
+			}
+			// Environment overrides apply from the first start, not only after
+			// the file exists. They stay out of the file just written.
+			c.applyEnvOverrides()
+			return nil
 		}
 		return fmt.Errorf("error reading config file: %w", err)
 	}
@@ -454,10 +461,7 @@ func (c *Config) SaveAuth(auth *Auth) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(c.AuthFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.WriteFile(c.AuthFile(), data, 0600); err != nil {
+	if err := writeConfigFile(c.AuthFile(), data); err != nil {
 		return err
 	}
 	c.Auth = &updated
@@ -617,16 +621,7 @@ func (c *Config) setDefaults() {
 	c.QueueCleanup.Rules = mergeQueueCleanupRules(c.QueueCleanup.Rules)
 
 	// Basic defaults
-	if c.URLBase == "" {
-		c.URLBase = "/"
-	}
-	// validate url base starts with /
-	if !strings.HasPrefix(c.URLBase, "/") {
-		c.URLBase = "/" + c.URLBase
-	}
-	if !strings.HasSuffix(c.URLBase, "/") {
-		c.URLBase += "/"
-	}
+	c.URLBase = normalizeURLBase(c.URLBase)
 
 	if c.Port == "" {
 		c.Port = DefaultPort
@@ -747,14 +742,79 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(c.JsonFile(), 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+	return writeConfigFile(c.JsonFile(), data)
+}
+
+// writeConfigFile keeps the previous file intact until its replacement is ready.
+// When the directory or mount prevents creating or renaming a sibling file
+// (such as a single-file bind mount or a read-only directory), it falls back
+// to rewriting the file in place. Write or sync failures never fall back, so
+// the existing file is not truncated when disk writes fail.
+func writeConfigFile(path string, data []byte) error {
+	return writeConfigFileWith(path, data, replaceConfigFile)
+}
+
+func writeConfigFileWith(path string, data []byte, replace func(string, []byte) (bool, error)) error {
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.WriteFile(c.JsonFile(), data, 0600); err != nil {
-		fmt.Printf("Failed to write config file: %v\n", err)
-		return err
+	fallback, replaceErr := replace(path, data)
+	if replaceErr == nil {
+		return nil
+	}
+	if !fallback {
+		return replaceErr
+	}
+	if err := writeConfigFileInPlace(path, data); err != nil {
+		return errors.Join(replaceErr, err)
 	}
 	return nil
+}
+
+func replaceConfigFile(path string, data []byte) (fallback bool, err error) {
+	file, err := os.CreateTemp(filepath.Dir(path), ".decypharr-config-*")
+	if err != nil {
+		return canFallbackConfigWrite(err), err
+	}
+	defer os.Remove(file.Name())
+	return writeAndRenameConfigFile(file, path, data)
+}
+
+func writeAndRenameConfigFile(file *os.File, path string, data []byte) (fallback bool, err error) {
+	_, err = file.Write(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return false, err
+	}
+	if err = os.Rename(file.Name(), path); err != nil {
+		return canFallbackConfigWrite(err), err
+	}
+	return false, nil
+}
+
+func canFallbackConfigWrite(err error) bool {
+	return errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, syscall.EBUSY) ||
+		errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EROFS)
+}
+
+func writeConfigFileInPlace(path string, data []byte) error {
+	if err := os.Chmod(path, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
+func normalizeURLBase(value string) string {
+	if base := strings.Trim(value, "/"); base != "" {
+		return "/" + base + "/"
+	}
+	return "/"
 }
 
 // clearHotFields zeroes every field that can be applied at runtime without a

@@ -32,7 +32,7 @@ func (c *Config) applyEnvOverrides() {
 		c.BindAddress = val
 	}
 	if val := getEnv("URL_BASE"); val != "" {
-		c.URLBase = val
+		c.URLBase = normalizeURLBase(val)
 	}
 	if val := getEnv("LOG_LEVEL"); val != "" {
 		c.LogLevel = val

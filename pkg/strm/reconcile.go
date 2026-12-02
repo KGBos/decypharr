@@ -1,12 +1,14 @@
 package strm
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -67,18 +69,35 @@ func (s *Reconciler) desired(entry *storage.Entry) ([]strmTarget, []*storage.Fil
 	dir := entryDir(cfg, entry)
 	maxSidecar := cfg.Strm.SidecarMaxBytes()
 
-	var targets []strmTarget
-	var sidecars []*storage.File
+	var videos, sidecars []*storage.File
+	// Paths are counted case-folded: on a case-insensitive filesystem
+	// "Movie.strm" and "movie.strm" are the same file.
+	paths := make(map[string]int)
+	key := strings.ToLower
 	for _, f := range entry.GetActiveFiles() {
 		switch {
 		case utils.IsVideoFile(f.Name):
-			targets = append(targets, strmTarget{
-				path:    filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension)),
-				content: FileURL(base, cfg.Strm.Secret, entry.InfoHash, f.ID, f.Name),
-			})
+			videos = append(videos, f)
+			paths[key(filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension)))]++
 		case cfg.Strm.SidecarsEnabled() && IsSidecar(f.Name) && f.Size > 0 && f.Size <= maxSidecar:
 			sidecars = append(sidecars, f)
 		}
+	}
+	slices.SortFunc(videos, func(a, b *storage.File) int { return cmp.Compare(a.Name, b.Name) })
+	targets := make([]strmTarget, 0, len(videos))
+	for _, f := range videos {
+		path := filepath.Join(dir, FileName(f.Name, cfg.Strm.KeepMediaExtension))
+		if paths[key(path)] > 1 {
+			path = filepath.Join(dir, FileName(f.Name, true))
+			for i := 1; paths[key(path)] != 0; i++ {
+				path = filepath.Join(dir, fmt.Sprintf("%s.%d.strm", f.Name, i))
+			}
+			paths[key(path)] = 1
+		}
+		targets = append(targets, strmTarget{
+			path:    path,
+			content: FileURL(base, cfg.Strm.Secret, entry.InfoHash, f.ID, f.Name),
+		})
 	}
 	return targets, sidecars
 }

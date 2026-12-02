@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -88,5 +90,102 @@ func TestProbeEntryWithRemovedProvider(t *testing.T) {
 				t.Fatalf("active provider = %q", loaded.ActiveProvider)
 			}
 		})
+	}
+}
+
+type repairProbeClient struct {
+	debrid.Client
+	provider string
+	check    func(context.Context, string) error
+}
+
+func (c repairProbeClient) Config() config.Debrid { return config.Debrid{Provider: c.provider} }
+func (c repairProbeClient) SupportsCheck() bool   { return true }
+func (c repairProbeClient) CheckFile(ctx context.Context, _, link string) error {
+	return c.check(ctx, link)
+}
+
+type repairProbeBackend struct {
+	Backend
+	client debrid.Client
+}
+
+func (b repairProbeBackend) ProviderClient(string) debrid.Client { return b.client }
+
+func TestTorrentProbeDefersTransientErrorsAndUsesTorBoxPresence(t *testing.T) {
+	entry := &storage.Entry{
+		ActiveProvider: "my-torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"my-torbox": {ID: "42", Files: map[string]*storage.ProviderFile{
+				"video.mkv": {Id: "7"},
+			}},
+		},
+	}
+	file := &storage.File{Name: "video.mkv"}
+	for _, tc := range []struct {
+		name     string
+		provider string
+		err      error
+		want     storage.HealthStatus
+		link     string
+	}{
+		{"transient provider failure", "realdebrid", context.DeadlineExceeded, storage.HealthUnknown, "7"},
+		{"TorBox torrent removed", "torbox", customerror.HosterUnavailableError, storage.HealthBroken, "42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := repairProbeClient{provider: tc.provider, check: func(_ context.Context, link string) error {
+				if link != tc.link {
+					t.Fatalf("check link = %q, want %q", link, tc.link)
+				}
+				return tc.err
+			}}
+			r := &Service{backend: repairProbeBackend{client: client}}
+			result := r.probeTorrentFile(t.Context(), entry, file, file.Name, fileResult{}, RunOptions{UnrestrictLink: tc.provider == "torbox"})
+			if got := rollupStatus([]fileResult{{healthy: true}, result}); got != tc.want {
+				t.Fatalf("health = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCancelledTorrentProbeKeepsLastHealth(t *testing.T) {
+	store := newRepairTestStorage(t)
+	entry := &storage.Entry{
+		InfoHash: "0123456789012345678901234567890123456789", Name: "release",
+		Protocol: config.ProtocolTorrent, ActiveProvider: "realdebrid",
+		Files: map[string]*storage.File{
+			"video.mkv": {Name: "video.mkv", InfoHash: "0123456789012345678901234567890123456789"},
+		},
+		Providers: map[string]*storage.ProviderEntry{
+			"realdebrid": {ID: "example", Status: types.TorrentStatusDownloaded, Files: map[string]*storage.ProviderFile{
+				"video.mkv": {Id: "file", Link: "link"},
+			}},
+		},
+	}
+	if err := store.AddOrUpdate(entry); err != nil {
+		t.Fatal(err)
+	}
+	checked := time.Now().Truncate(time.Second).Add(-time.Hour)
+	due := checked.Add(24 * time.Hour)
+	if err := store.SaveEntryHealth(&storage.EntryHealth{
+		EntryName: entry.Name, Status: storage.HealthHealthy, LastCheckedAt: checked, NextCheckDueAt: due,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := repairProbeClient{provider: "realdebrid", check: func(ctx context.Context, _ string) error {
+		cancel()
+		return ctx.Err()
+	}}
+	r := New(Dependencies{Storage: store, Backend: repairProbeBackend{client: client}})
+	c := &candidate{name: entry.Name, item: &storage.EntryItem{Name: entry.Name, Files: entry.Files}}
+	if got := r.probeEntry(ctx, "run", c, newErrorCache(), nil, RunOptions{}, false); got != nil {
+		t.Fatalf("cancelled probe returned a new result: %#v", got)
+	}
+	saved, err := store.GetEntryHealth(entry.Name)
+	if err != nil || saved.Status != storage.HealthHealthy || saved.ActiveRunID != "" ||
+		!saved.LastCheckedAt.Equal(checked) || !saved.NextCheckDueAt.Equal(due) {
+		t.Fatalf("cancelled probe changed saved health: %#v, error %v", saved, err)
 	}
 }

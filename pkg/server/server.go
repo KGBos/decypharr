@@ -3,10 +3,10 @@ package server
 import (
 	"context"
 	"embed"
-	"errors"
 	"fmt"
 	"html/template"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -179,25 +179,25 @@ func (s *Server) Restart() {
 func (s *Server) Start(ctx context.Context) error {
 	cfg := config.Get()
 
-	// Start background stats collector
-	s.stats.Start(ctx)
-
 	addr := fmt.Sprintf("%s:%s", cfg.BindAddress, cfg.Port)
-	s.logger.Info().Msgf("Starting server on %s%s", addr, cfg.URLBase)
-	srv := &http.Server{
-		Addr:    addr,
-		Handler: s.router,
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listen for HTTP on %s: %w", addr, err)
 	}
 
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.logger.Error().Err(err).Msgf("Error starting server")
-		}
-	}()
+	s.stats.Start(ctx)
+	s.logger.Info().Msgf("Starting server on %s%s", addr, cfg.URLBase)
+	srv := &http.Server{Handler: s.router}
+	result := make(chan error, 1)
+	go func() { result <- srv.Serve(listener) }()
 
-	<-ctx.Done()
-	s.logger.Info().Msg("Shutting down gracefully...")
-	return srv.Shutdown(context.Background())
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
+		s.logger.Info().Msg("Shutting down gracefully...")
+		return srv.Shutdown(context.Background())
+	}
 }
 
 func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {

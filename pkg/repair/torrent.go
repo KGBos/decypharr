@@ -20,7 +20,9 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 		result.reason = "provider_client_not_found"
 		return result
 	}
-	if opts.UnrestrictLink {
+	provider := client.Config().Provider
+	isTorBox := provider == "torbox"
+	if opts.UnrestrictLink && !isTorBox {
 		return r.probeTorrentFileByUnrestrict(ctx, entry, file, name, result, client)
 	}
 	if !client.SupportsCheck() {
@@ -28,6 +30,14 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 		return result
 	}
 	link := linkOf(entry, name)
+	if isTorBox {
+		// TorBox identifies a torrent by its placement ID, not by a file link,
+		// so CheckFile takes that ID in the link argument. Keep the file link
+		// only when the placement carries no ID.
+		if placement := entry.GetActiveProvider(); placement != nil {
+			link = cmp.Or(placement.ID, link)
+		}
+	}
 	if link == "" {
 		result.broken = true
 		result.reason = "missing_provider_link"
@@ -35,12 +45,13 @@ func (r *Service) probeTorrentFile(ctx context.Context, entry *storage.Entry, fi
 	}
 	if err := client.CheckFile(ctx, file.InfoHash, link); err == nil {
 		result.healthy = true
-		r.hearsay.ObserveTorrent(client.Config().Provider, file.InfoHash, true)
+		r.hearsay.ObserveTorrent(provider, file.InfoHash, true)
 	} else if errors.Is(err, customerror.HosterUnavailableError) {
 		result.broken = true
 		result.reason = "hoster_unavailable"
-		r.hearsay.ObserveTorrent(client.Config().Provider, file.InfoHash, false)
+		r.hearsay.ObserveTorrent(provider, file.InfoHash, false)
 	} else {
+		result.deferred = true
 		result.reason = "provider_probe_error"
 	}
 	return result
@@ -88,6 +99,7 @@ func (r *Service) probeTorrentFileByUnrestrict(ctx context.Context, entry *stora
 		r.hearsay.ObserveTorrent(client.Config().Provider, file.InfoHash, false)
 		return result
 	}
+	result.deferred = true
 	result.reason = "unrestrict_link_error"
 	return result
 }
