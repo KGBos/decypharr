@@ -145,55 +145,10 @@ jobs:
           name: windows-amd64
           path: dist/decypharr_Windows_x86_64.zip
 
-  # Build macOS binaries (CGO required, needs macFUSE headers)
-  build-darwin:
-    runs-on: macos-latest
-    needs: prepare
-    strategy:
-      matrix:
-        include:
-          - arch: amd64
-            label: x86_64
-          - arch: arm64
-            label: arm64
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-          cache: true
-
-      - name: Install macFUSE headers
-        run: brew install macfuse
-
-      - name: Build
-        env:
-          CGO_ENABLED: 1
-          GOOS: darwin
-          GOARCH: ${{ matrix.arch }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
-        run: |
-          mkdir -p dist
-          go build -trimpath \
-            -ldflags="-s -w -X ${LDFLAGS_PKG}.Version=${VERSION} -X ${LDFLAGS_PKG}.Channel=${CHANNEL}" \
-            -o dist/decypharr
-
-      - name: Package
-        run: tar czf "dist/decypharr_Darwin_${{ matrix.label }}.tar.gz" -C dist decypharr
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: darwin-${{ matrix.arch }}
-          path: dist/decypharr_Darwin_*.tar.gz
-
   # Create GitHub release with all binaries
   release:
     runs-on: ubuntu-latest
-    needs: [ prepare, build-linux, build-windows, build-darwin ]
+    needs: [ prepare, build-linux, build-windows ]
     steps:
       - uses: actions/checkout@v4
         with:
