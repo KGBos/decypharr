@@ -116,6 +116,13 @@ type Manager struct {
 	downloadTasks    sync.WaitGroup
 	downloadsStopped bool
 	cancelDownloads  context.CancelFunc
+	// cacheWarmGate is a Manager-wide slot limiter so overlapping season packs
+	// cannot each open the configured max cache-warm TorBox reads at once.
+	cacheWarmOnce sync.Once
+	cacheWarmGate *cacheWarmGate
+	// warmOneFileFn, when set, replaces warmOneFile. Tests use it to observe
+	// concurrency without touching the mount.
+	warmOneFileFn func(ctx context.Context, path string) error
 
 	// Notifications service
 	Notifications *notifications.Service
@@ -344,12 +351,7 @@ func (m *Manager) initLinkService() {
 
 func (m *Manager) initJobQueue() {
 	m.jobQueue = NewJobQueue(m.ctx, m.config.MaxActiveDownloads, m.processJob)
-	// Restore persisted active/queued downloads in the background. With large
-	// queues this re-parses thousands of NZBs over the network, and running it
-	// inline blocked manager construction — and therefore the HTTP server —
-	// for 60-90 minutes on big libraries, during which every arr reported
-	// "download client unavailable". Backgrounding lets the API serve and the
-	// worker pool drain immediately while the restore catches up.
+	// Restore the queue in the background so large backlogs do not delay startup.
 	m.startDownloadTask(func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -556,7 +558,7 @@ func (m *Manager) Stop() error {
 	if m.mountManager != nil {
 		m.logger.Info().Msg("Stopping mount manager")
 		if err := m.mountManager.Stop(); err != nil {
-			m.logger.Warn().Err(err).Msg("Failed to stop mount manager")
+			return fmt.Errorf("failed to stop mount manager: %w", err)
 		}
 	}
 	if m.repair != nil {
@@ -580,7 +582,9 @@ func (m *Manager) Stop() error {
 		}
 	}
 
-	m.hearsay.Close()
+	if m.hearsay != nil {
+		m.hearsay.Close()
+	}
 
 	// Close storage
 	if m.storage != nil {
@@ -601,7 +605,7 @@ func (m *Manager) Reset() error {
 
 	// Stop resources before resetting
 	if err := m.Stop(); err != nil {
-		m.logger.Warn().Err(err).Msg("Failed to stop manager during reset")
+		return fmt.Errorf("failed to stop manager during reset: %w", err)
 	}
 
 	// Reopen storage database (it was closed by Stop)
