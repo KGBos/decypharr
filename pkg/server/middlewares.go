@@ -25,7 +25,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, "Authentication setup required", http.StatusUnauthorized)
 			} else {
-				http.Redirect(w, r, "/register", http.StatusSeeOther)
+				http.Redirect(w, r, s.urlPath("/register"), http.StatusSeeOther)
 			}
 			return
 		}
@@ -46,7 +46,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			if isAPI {
 				s.sendJSONError(w, "Authentication required. Please provide a valid API token in the Authorization header (Bearer <token>) or authenticate via session cookies.", http.StatusUnauthorized)
 			} else {
-				http.Redirect(w, r, "/login", http.StatusSeeOther)
+				http.Redirect(w, r, s.urlPath("/login"), http.StatusSeeOther)
 			}
 			return
 		}
@@ -58,11 +58,20 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 // isAPIRequest reports whether an authentication failure should be returned as
 // JSON instead of redirecting the caller to the login page.
 func (s *Server) isAPIRequest(r *http.Request) bool {
-	path := r.URL.Path
-	if urlBase := strings.TrimSuffix(s.urlBase, "/"); urlBase != "" {
-		path = strings.TrimPrefix(path, urlBase)
-	}
+	path := s.routePath(r.URL.Path)
 	return strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/webhooks/")
+}
+
+func (s *Server) routePath(path string) string {
+	base := strings.TrimSuffix(s.urlBase, "/")
+	if path == base || strings.HasPrefix(path, base+"/") {
+		return strings.TrimPrefix(path, base)
+	}
+	return path
+}
+
+func (s *Server) urlPath(path string) string {
+	return strings.TrimSuffix(s.urlBase, "/") + path
 }
 
 // sendJSONError sends a JSON error response
@@ -83,15 +92,15 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := config.Get()
 
-		// Skip setup check for setup-related routes
-		if strings.HasPrefix(r.URL.Path, "/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/setup") ||
-			strings.HasPrefix(r.URL.Path, "/api/login") ||
-			strings.HasPrefix(r.URL.Path, "/api/logout") ||
-			strings.HasPrefix(r.URL.Path, "/api/config") ||
-			strings.HasPrefix(r.URL.Path, "/assets") ||
-			strings.HasPrefix(r.URL.Path, "/images") ||
-			r.URL.Path == "/version" {
+		// These are the only routes the wizard needs: it renders at /setup,
+		// loads its assets and /version, reads /api/config and posts
+		// /api/setup/complete. Anything else (including /login and /register)
+		// waits for setup, so a half-configured instance never exposes the app.
+		path := s.routePath(r.URL.Path)
+		exact := strings.TrimSuffix(path, "/")
+		if exact == "/setup" || exact == "/version" || exact == "/api/config" ||
+			exact == "/api/setup/complete" ||
+			strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/images/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -100,9 +109,9 @@ func (s *Server) setupRedirectMiddleware(next http.Handler) http.Handler {
 		if err := cfg.SetupComplete(); err != nil {
 			isAPI := s.isAPIRequest(r)
 			if isAPI {
-				s.sendJSONError(w, fmt.Sprintf("[error] %s Setup wizard must be completed first. Please visit /setup", err), http.StatusServiceUnavailable)
+				s.sendJSONError(w, fmt.Sprintf("[error] %s Setup wizard must be completed first. Please visit %s", err, s.urlPath("/setup")), http.StatusServiceUnavailable)
 			} else {
-				http.Redirect(w, r, "/setup", http.StatusSeeOther)
+				http.Redirect(w, r, s.urlPath("/setup"), http.StatusSeeOther)
 			}
 			return
 		}

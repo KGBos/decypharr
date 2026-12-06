@@ -4,8 +4,11 @@ import (
 	"html/template"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/gorilla/sessions"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 )
@@ -114,4 +117,100 @@ func TestRegisterRedirects(t *testing.T) {
 	if w := serve(s, http.MethodPost, "/register", false); w.Code != http.StatusForbidden {
 		t.Errorf("token-only: POST /register = %d, want 403", w.Code)
 	}
+}
+
+func TestSetupRedirectAllowListUnderURLBase(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	t.Setenv("DECYPHARR_URL_BASE", "media")
+	cfg := config.Get()
+	if err := cfg.SetupComplete(); err == nil {
+		t.Fatal("fresh install reports setup complete")
+	}
+
+	s := newTestServer(t)
+	s.urlBase = cfg.URLBase
+	reached := false
+	next := s.setupRedirectMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	serve := func(method, path string) *httptest.ResponseRecorder {
+		t.Helper()
+		reached = false
+		w := httptest.NewRecorder()
+		next.ServeHTTP(w, httptest.NewRequest(method, path, nil))
+		return w
+	}
+
+	// The wizard and everything it loads stays reachable under the URL base.
+	for _, path := range []string{
+		"/media/setup",
+		"/media/setup/",
+		"/media/version",
+		"/media/api/config",
+		"/media/api/setup/complete",
+		"/media/assets/js/setup.js",
+		"/media/images/favicon/favicon-32x32.png",
+	} {
+		if w := serve(http.MethodGet, path); w.Code != http.StatusOK || !reached {
+			t.Errorf("GET %s = %d, reached=%v, want the setup allow-list to pass it through", path, w.Code, reached)
+		}
+	}
+
+	// Everything else waits for setup. API calls get JSON, pages redirect, and
+	// neither leaves the URL base out of the destination.
+	if w := serve(http.MethodGet, "/media/api/torrents"); w.Code != http.StatusServiceUnavailable || reached {
+		t.Errorf("GET /media/api/torrents = %d, want 503", w.Code)
+	}
+	if w := serve(http.MethodGet, "/media/browse"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/media/setup" {
+		t.Errorf("GET /media/browse = %d %q, want 303 /media/setup", w.Code, w.Header().Get("Location"))
+	}
+	// Sign-in is unreachable before setup completes; the wizard comes first.
+	if w := serve(http.MethodPost, "/media/login"); w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/media/setup" {
+		t.Errorf("POST /media/login = %d %q, want 303 /media/setup", w.Code, w.Header().Get("Location"))
+	}
+}
+
+func TestSetupAndSignInUnderURLBase(t *testing.T) {
+	config.Reset()
+	t.Cleanup(config.Reset)
+	config.SetConfigPath(t.TempDir())
+	t.Setenv("DECYPHARR_URL_BASE", "media")
+	cfg := config.Get()
+	if cfg.URLBase != "/media/" {
+		t.Fatalf("URL base = %q on first start", cfg.URLBase)
+	}
+	s := newTestServer(t)
+	s.urlBase = cfg.URLBase
+	s.cookie = sessions.NewCookieStore([]byte(cfg.SecretKey()))
+	router := chi.NewRouter()
+	router.Mount("/media", s.WebRoutes())
+	request := func(method, path, body string, status int, location string) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		router.ServeHTTP(w, r)
+		if w.Code != status || w.Header().Get("Location") != location {
+			t.Fatalf("%s %s returned %d, location %q, want %d, %q", method, path, w.Code, w.Header().Get("Location"), status, location)
+		}
+		return w
+	}
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/setup")
+	setup := request("GET", "/media/setup", "", http.StatusOK, "")
+	if !strings.Contains(setup.Body.String(), "/media/assets/js/setup.js") {
+		t.Fatal("setup page did not use the asset base")
+	}
+	request("GET", "/media/assets/js/setup.js", "", http.StatusOK, "")
+	request("POST", "/media/api/setup/complete", "", http.StatusBadRequest, "")
+
+	cfg.DownloadFolder = t.TempDir()
+	cfg.Debrids = []config.Debrid{{Name: "realdebrid", APIKey: "key"}}
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/register")
+	request("GET", "/media/register", "", http.StatusOK, "")
+	request("POST", "/media/register", "username=admin&password=test-password&confirmPassword=test-password", http.StatusSeeOther, "/media/")
+	request("GET", "/media/", "", http.StatusSeeOther, "/media/login")
+	request("POST", "/media/login", `{"username":"admin","password":"test-password"}`, http.StatusSeeOther, "/media/")
 }
