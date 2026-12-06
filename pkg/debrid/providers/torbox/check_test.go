@@ -33,7 +33,8 @@ func TestCheckFileHonorsCancellation(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if cancelBefore {
-				provider.downloadPresentLoaded = true
+				provider.downloadPresent = map[string]bool{}
+				provider.downloadPresentLoadedAt = time.Now()
 				cancel()
 			}
 			done := make(chan error, 1)

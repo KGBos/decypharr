@@ -1,0 +1,187 @@
+package torbox
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/utils"
+	"github.com/sirrobot01/decypharr/pkg/debrid/types"
+	"golang.org/x/time/rate"
+)
+
+// Distinct uncached grabs are paced to stay under TorBox's 60/hour uncached
+// quota; cached-only creates are checked first and never wait for that token.
+func TestUncachedCreatesArePacedCachedCreatesAreNot(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	var creates atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/torrents/checkcached":
+			hash := r.URL.Query().Get("hash")
+			_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+		case "/api/torrents/createtorrent":
+			creates.Add(1)
+			hash := strings.TrimPrefix(r.FormValue("magnet"), "magnet:?xt=urn:btih:")
+			_, _ = fmt.Fprintf(w, `{"success":true,"data":{"torrent_id":41,"hash":%q}}`, hash)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	tb := testTorbox(server.URL)
+	tb.uncachedLimiter = rate.NewLimiter(rate.Limit(1.0/3600), 1)
+	torrent := func(hash string, uncached bool) *types.Torrent {
+		return &types.Torrent{InfoHash: hash, DownloadUncached: uncached, Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:" + hash}}
+	}
+
+	if _, err := tb.SubmitMagnet(torrent("aa01", true)); err != nil {
+		t.Fatalf("first uncached create: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := tb.executeSubmission(ctx, torrent("aa02", true), "aa02"); err == nil {
+		t.Fatal("second uncached create within the hour was not paced")
+	}
+	if creates.Load() != 1 {
+		t.Fatalf("creates=%d after a paced uncached create, want 1", creates.Load())
+	}
+	for _, hash := range []string{"bb01", "bb02", "bb03"} {
+		start := time.Now()
+		if _, err := tb.SubmitMagnet(torrent(hash, false)); err != nil {
+			t.Fatalf("cached create %s: %v", hash, err)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Fatalf("cached create %s waited %s for the uncached quota", hash, waited)
+		}
+	}
+	if creates.Load() != 4 {
+		t.Fatalf("creates=%d, want 1 uncached + 3 cached", creates.Load())
+	}
+}
+
+func TestUncachedCreateRateConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  float64
+	}{
+		{"", DefaultUncachedCreatesPerHour},
+		{"30/hour", 30},
+		{"1/minute", 60},
+		{"120/hour", 60},
+		{"bogus", DefaultUncachedCreatesPerHour},
+	} {
+		if got := uncachedCreatesPerHour(config.Debrid{TorboxUncachedCreateRate: tc.value}, zerolog.Nop()); got != tc.want {
+			t.Errorf("torbox_uncached_create_rate=%q: %v per hour, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
+// Repeated /requestdl 5xx (TorBox 500 DATABASE_ERROR) must not let every cold
+// read call the endpoint again at the general client rate: successive
+// resolutions wait out a growing pause, and a caller that cannot wait makes no
+// wire call at all.
+func TestRequestdlOutageBacksOffSuccessiveResolutions(t *testing.T) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file); err == nil {
+		t.Fatal("first resolution succeeded against a 500")
+	}
+	start := time.Now()
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file); err == nil {
+		t.Fatal("second resolution succeeded against a 500")
+	}
+	if waited := time.Since(start); waited < 400*time.Millisecond {
+		t.Fatalf("second resolution waited only %s after a 500", waited)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := tb.GetDownloadLinkForPlayback(ctx, "1", file); err == nil {
+		t.Fatal("impatient resolution succeeded during the pause")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("requestdl wire calls=%d, want 2 (the paused call makes none)", calls.Load())
+	}
+}
+
+// A dead torrent's repeated 500 DATABASE_ERROR must not delay /requestdl for a
+// healthy torrent (KGBos/liteflix#1091: one dead torrent stalled every read).
+func TestRequestdlDeadTorrentDoesNotDelayHealthyTorrent(t *testing.T) {
+	var deadCalls, healthyCalls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("torrent_id") == "1" {
+			deadCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+			return
+		}
+		healthyCalls.Add(1)
+		_, _ = fmt.Fprint(w, `{"success":true,"data":"https://cdn.example.test/healthy"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	dead := &types.File{Id: "2", Link: "torbox://1/2", Name: "dead"}
+	healthy := &types.File{Id: "3", Link: "torbox://7/3", Name: "healthy"}
+
+	for range 2 {
+		if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", dead); err == nil {
+			t.Fatal("dead torrent resolved against a 500")
+		}
+	}
+	start := time.Now()
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "7", healthy); err != nil {
+		t.Fatalf("healthy torrent: %v", err)
+	}
+	if waited := time.Since(start); waited > 200*time.Millisecond {
+		t.Fatalf("healthy torrent waited %s behind a dead torrent", waited)
+	}
+	if deadCalls.Load() != 2 || healthyCalls.Load() != 1 {
+		t.Fatalf("wire calls dead=%d healthy=%d, want 2 and 1", deadCalls.Load(), healthyCalls.Load())
+	}
+}
+
+// A /requestdl failure names its torrent in the log, so an operator or the
+// LiteFlix torbox-429-watchdog can tell one dead torrent failing repeatedly
+// from many torrents failing at once. The token never appears.
+func TestRequestdlFailureLogsTorrentID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = fmt.Fprint(w, `{"success":false,"error":"DATABASE_ERROR"}`)
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+	var buf bytes.Buffer
+	tb.logger = zerolog.New(&buf)
+	file := &types.File{Id: "2", Link: "torbox://41/2", Name: "dead"}
+
+	if _, err := tb.GetDownloadLinkForPlayback(context.Background(), "41", file); err == nil {
+		t.Fatal("dead torrent resolved against a 500")
+	}
+	got := buf.String()
+	for _, want := range []string{`"message":"TorBox requestdl failed"`, `"http_status":500`, `"provider_error_code":"DATABASE_ERROR"`, `"torrent_id":"41"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("log %q missing %s", got, want)
+		}
+	}
+	if strings.Contains(got, "token") {
+		t.Fatalf("log %q mentions the token", got)
+	}
+}
