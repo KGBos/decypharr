@@ -21,20 +21,32 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 
 	h, _ := s.GetEntryHealth(c.name)
 	if h == nil {
-		h = &storage.EntryHealth{EntryName: c.name}
+		h = &storage.EntryHealth{EntryName: c.name, Status: storage.HealthUnknown}
 	}
-	previous := h.Status
-
-	h.PreviousStatus = previous
-	h.Status = storage.HealthRepairing
-	h.ActiveRunID = runID
-	h.Protocol = ""
-	r.saveHealth(h)
+	running := *h
+	running.PreviousStatus = h.Status
+	running.Status = storage.HealthRepairing
+	running.ActiveRunID = runID
+	running.Protocol = ""
+	r.saveHealth(&running)
 
 	names := orderedFilenames(c.item)
 	results := r.probeFiles(ctx, c, names, nzb, opts)
-	if autoRepair {
+	// Decide once whether the probe finished. A cancel that lands during
+	// auto-heal must not discard a verdict the heal already acted on.
+	interrupted := ctx.Err() != nil
+	if autoRepair && !interrupted {
 		r.autoHealResults(ctx, results, heal)
+	}
+	if interrupted {
+		// The probe was interrupted, so its results are not a verdict. Write
+		// back the record sampled before the probe: that clears the
+		// HealthRepairing marker and ActiveRunID while leaving LastCheckedAt
+		// and NextCheckDueAt alone, so the entry stays due for a retry instead
+		// of being judged on a partial run. With no prior record this persists
+		// an empty HealthUnknown, which is also the pre-probe state.
+		r.saveHealth(h)
+		return nil
 	}
 
 	broken := r.brokenFiles(c, results)
@@ -51,9 +63,7 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 	h.DirtyReason = ""
 	h.ActiveRunID = ""
 	h.PreviousStatus = ""
-	if proto := firstProtocol(results); proto != "" {
-		h.Protocol = proto
-	}
+	h.Protocol = firstProtocol(results)
 	switch final {
 	case storage.HealthHealthy:
 		h.LastOKAt = h.LastCheckedAt
