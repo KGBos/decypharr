@@ -32,7 +32,7 @@ func (c *Config) applyEnvOverrides() {
 		c.BindAddress = val
 	}
 	if val := getEnv("URL_BASE"); val != "" {
-		c.URLBase = val
+		c.URLBase = normalizeURLBase(val)
 	}
 	if val := getEnv("LOG_LEVEL"); val != "" {
 		c.LogLevel = val
@@ -73,6 +73,11 @@ func (c *Config) applyEnvOverrides() {
 	if val := getEnv("MAX_ACTIVE_DOWNLOADS"); val != "" {
 		if v, err := strconv.Atoi(val); err == nil {
 			c.MaxActiveDownloads = v
+		}
+	}
+	if val := getEnv("MAX_CACHE_WARM_WORKERS"); val != "" {
+		if v, err := strconv.Atoi(val); err == nil {
+			c.MaxCacheWarmWorkers = v
 		}
 	}
 	if val := getEnv("SKIP_PRE_CACHE"); val != "" {
