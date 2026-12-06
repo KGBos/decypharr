@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -87,56 +88,65 @@ func (m *Manager) processNZBJob(ctx context.Context, job *Job) error {
 	if _, err := m.queue.GetTorrent(job.Entry.InfoHash); err != nil {
 		return nil
 	}
-	if job.NZBMeta == nil {
-		if job.Request == nil {
-			return fmt.Errorf("NZB job has no request or processing payload")
+	entry := job.Entry
+	stagedPath := entry.Magnet
+	sourcePath := stagedPath
+	if job.Request == nil {
+		// A restored job has no request, so the bytes come from disk. Parsing
+		// saves <id>.nzb before it clears entry.Magnet, so a job interrupted
+		// after the parse still finds its source there.
+		if meta, err := m.usenet.GetNZBHeader(entry.InfoHash); err == nil && meta != nil && meta.Path != "" {
+			sourcePath = meta.Path
 		}
-		content, err := os.ReadFile(job.Entry.Magnet)
-		if err != nil {
-			return fmt.Errorf("read staged NZB: %w", err)
+	}
+	if sourcePath == "" {
+		// Neither the staged copy nor the stored .nzb survived. There is
+		// nothing left to parse; fail with the reason instead of reading "".
+		return fmt.Errorf("queued NZB %q has no staged or stored source to parse", entry.InfoHash)
+	}
+	content, err := os.ReadFile(sourcePath)
+	if err != nil {
+		return fmt.Errorf("read queued NZB: %w", err)
+	}
+	name := cmp.Or(entry.OriginalFilename, entry.Name)
+	// Parsing checks segments over NNTP, so give it the same budget as processing.
+	parseCtx, cancelParse := context.WithTimeout(ctx, m.usenetTimeout)
+	meta, groups, err := m.usenet.ParseWithID(parseCtx, entry.InfoHash, name, content, entry.Category)
+	cancelParse()
+	if err != nil {
+		if errors.Is(err, customerror.UsenetSegmentMissingError) {
+			m.reportNZBAvailability(hearsay.NZBSubjectFromGroups(groups), false)
 		}
-		// Parsing stats segments over NNTP. It ran on the bare queue context,
-		// so a degraded provider held the worker slot with no upper bound;
-		// give it the same budget the processing stage gets.
-		parseCtx, cancelParse := context.WithTimeout(ctx, m.usenetTimeout)
-		meta, groups, err := m.usenet.ParseWithID(parseCtx, job.Entry.InfoHash, job.Request.Name, content, job.Request.Arr.Name)
-		cancelParse()
-		if err != nil {
-			// A missing article at the parse stage is a definitive
-			// availability result: record and share it before failing the
-			// queued entry, so the arr can move to another release.
-			if m.hearsay != nil && errors.Is(err, customerror.UsenetSegmentMissingError) {
-				m.hearsay.ReportNZB(hearsay.NZBSubjectFromGroups(groups), false)
-			}
-			return fmt.Errorf("usenet parse failed: %w", err)
-		}
+		return fmt.Errorf("usenet parse failed: %w", err)
+	}
 
-		// Own truth or a strong network consensus that the segments are
-		// gone means the availability check is doomed. The accepted SAB
-		// job is marked failed in history, which tells the arr to retry.
-		if m.hearsay != nil && m.hearsay.NZBClaimedIncomplete(hearsay.NZBSubjectFromGroups(groups)) {
-			return fmt.Errorf("nzb rejected: hearsay claims segments missing on every configured backbone")
-		}
+	// A strong consensus that segments are gone lets Arr try another release.
+	if m.hearsay != nil && m.hearsay.NZBClaimedIncomplete(hearsay.NZBSubjectFromGroups(groups)) {
+		return fmt.Errorf("nzb rejected: hearsay claims segments missing on every configured backbone")
+	}
 
-		m.usenet.RemoveStagedNZB(job.Entry.Magnet)
-		job.Entry.Magnet = ""
-		job.NZBMeta = meta
-		job.NZBGroups = groups
-		job.Entry.Name = meta.Name
-		job.Entry.OriginalFilename = meta.Name
-		job.Entry.Size = meta.TotalSize
-		job.Entry.Bytes = meta.TotalSize
-		job.Entry.Status = debridTypes.TorrentStatusDownloading
-		job.Entry.ActiveProvider = "usenet"
-		_ = job.Entry.AddUsenetProvider(meta)
-		if err := m.queue.Update(job.Entry); err != nil {
-			return fmt.Errorf("update queued NZB: %w", err)
-		}
+	entry.Magnet = ""
+	entry.Name = meta.Name
+	entry.OriginalFilename = meta.Name
+	entry.Size = meta.TotalSize
+	entry.Bytes = meta.TotalSize
+	entry.Status = debridTypes.TorrentStatusDownloading
+	entry.ActiveProvider = "usenet"
+	_ = entry.AddUsenetProvider(meta)
+	if err := m.queue.Update(entry); err != nil {
+		return fmt.Errorf("update queued NZB: %w", err)
+	}
+	// The staged copy is a queue-time artifact, not the parsed source: drop it
+	// once parsing has saved its own <id>.nzb (meta.Path), whichever path this
+	// job read from. Comparing against sourcePath would leave it orphaned on a
+	// restored job, which reads meta.Path instead.
+	if stagedPath != "" && stagedPath != meta.Path {
+		m.usenet.RemoveStagedNZB(stagedPath)
 	}
 	if job.Request != nil {
 		job.Request.Status = "started"
 	}
-	return m.processNewNzb(ctx, job.Entry, job.NZBMeta, job.NZBGroups)
+	return m.processNewNzb(ctx, entry, meta, groups)
 }
 
 func (m *Manager) processNZB(ctx context.Context, entry *storage.Entry, metadata *storage.NZB) error {
@@ -169,6 +179,15 @@ func (m *Manager) processNZB(ctx context.Context, entry *storage.Entry, metadata
 	return nil
 }
 
+// reportNZBAvailability records an NZB result when Hearsay is available.
+// Hearsay is optional and may be nil when it is disabled or failed to initialize.
+func (m *Manager) reportNZBAvailability(subject string, complete bool) {
+	if m.hearsay == nil {
+		return
+	}
+	m.hearsay.ReportNZB(subject, complete)
+}
+
 // processNewNzb processes a new NZB entry after it has been added to the usenet client
 func (m *Manager) processNewNzb(parentCtx context.Context, entry *storage.Entry, metadata *storage.NZB, groups map[string]*parser.FileGroup) error {
 	// Create context with timeout for processing
@@ -189,11 +208,11 @@ func (m *Manager) processNewNzb(parentCtx context.Context, entry *storage.Entry,
 			return fmt.Errorf("usenet processing timed out after %s: %w", m.usenetTimeout, err)
 		}
 		if errors.Is(err, customerror.UsenetSegmentMissingError) {
-			m.hearsay.ReportNZB(hearsaySubject, false)
+			m.reportNZBAvailability(hearsaySubject, false)
 		}
 		return fmt.Errorf("failed to process nzb: %w", err)
 	}
-	m.hearsay.ReportNZB(hearsaySubject, true)
+	m.reportNZBAvailability(hearsaySubject, true)
 
 	metadata = updatedNZB
 	return m.processNZB(ctx, entry, metadata)
