@@ -249,6 +249,7 @@ class ConfigManager {
         if ($('repair.stop_schedule')) $('repair.stop_schedule').value = repair.stop_schedule || '';
         if ($('repair.auto_repair')) $('repair.auto_repair').checked = !!repair.auto_repair;
         if ($('repair.verify_content')) $('repair.verify_content').checked = !!repair.verify_content;
+        if ($('repair.max_reacquisitions_per_run')) $('repair.max_reacquisitions_per_run').value = repair.max_reacquisitions_per_run || '';
     }
 
     collectRepairConfig() {
@@ -270,6 +271,7 @@ class ConfigManager {
             stop_schedule: $('repair.stop_schedule')?.value.trim() || '',
             auto_repair: $('repair.auto_repair')?.checked || false,
             verify_content: $('repair.verify_content')?.checked || false,
+            max_reacquisitions_per_run: Math.max(0, parseInt($('repair.max_reacquisitions_per_run')?.value, 10) || 0),
             arrs,
         };
     }

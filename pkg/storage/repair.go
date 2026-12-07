@@ -56,6 +56,9 @@ type RepairRunStats struct {
 	Repaired     int `json:"repaired"`
 	Cleared      int `json:"cleared,omitempty"`
 	RepairFailed int `json:"repair_failed"`
+	// RepairDeferred counts broken files left for a later sweep because the
+	// run reached repair.max_reacquisitions_per_run.
+	RepairDeferred int `json:"repair_deferred,omitempty"`
 }
 
 // RepairRun is the append-only history record produced by a single sweep.

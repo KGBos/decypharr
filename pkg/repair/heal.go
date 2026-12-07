@@ -37,8 +37,10 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 		return
 	}
 
+	budget := r.budgetFor(run)
 	initiated := 0
 	failed := 0
+	deferred := 0
 	for _, broken := range health.BrokenFiles {
 		if ctx != nil && ctx.Err() != nil {
 			break
@@ -46,7 +48,20 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 		if broken.ArrName == "" || !r.reacquirable(broken) {
 			continue
 		}
+		if !budget.take() {
+			deferred++
+			r.logger.Warn().
+				Str("arr", broken.ArrName).
+				Str("entry_id", broken.InfoHash).
+				Str("file", broken.FileName).
+				Int("max_reacquisitions_per_run", budget.limit).
+				Msg("Repair: reacquisition cap reached; leaving for a later sweep")
+			continue
+		}
 		job, err := r.reacquireBrokenFile(ctx, broken)
+		if err != nil {
+			budget.release()
+		}
 		switch {
 		case err == nil:
 			initiated++
@@ -66,14 +81,17 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 		}
 	}
 
-	if initiated == 0 && failed == 0 {
+	if initiated == 0 && failed == 0 && deferred == 0 {
 		return
 	}
-	health.LastRepairAt = time.Now()
-	r.saveHealth(health)
+	if initiated > 0 || failed > 0 {
+		health.LastRepairAt = time.Now()
+		r.saveHealth(health)
+	}
 	statsMu.Lock()
 	run.Stats.Repaired += initiated
 	run.Stats.RepairFailed += failed
+	run.Stats.RepairDeferred += deferred
 	r.saveRun(run)
 	statsMu.Unlock()
 }
@@ -87,6 +105,7 @@ func (r *Service) healDanglingArrFiles(ctx context.Context, run *storage.RepairR
 		fileID  int
 	}
 	seen := make(map[arrFile]struct{}, len(files))
+	budget := r.budgetFor(run)
 	for _, d := range files {
 		if ctx.Err() != nil {
 			return
@@ -108,6 +127,11 @@ func (r *Service) healDanglingArrFiles(ctx context.Context, run *storage.RepairR
 			log.Warn().Err(errReacquirerUnavailable).Msg("Repair: failed to queue Arr reacquisition for removed entry")
 			continue
 		}
+		if !budget.take() {
+			run.Stats.RepairDeferred++
+			log.Warn().Int("max_reacquisitions_per_run", budget.limit).Msg("Repair: reacquisition cap reached; leaving removed entry for a later sweep")
+			continue
+		}
 		job, err := r.reacquirer.ReacquireLibraryFile(ctx, reacquire.LibraryRequest{
 			ArrName: d.arrName, ArrFileID: d.file.FileId, LibraryPath: d.file.Path, Cause: reacquire.CauseRepair,
 		})
@@ -115,6 +139,7 @@ func (r *Service) healDanglingArrFiles(ctx context.Context, run *storage.RepairR
 			err = errors.New("arr reacquirer returned no job")
 		}
 		if err != nil {
+			budget.release()
 			run.Stats.RepairFailed++
 			log.Warn().Err(err).Msg("Repair: failed to queue Arr reacquisition for removed entry")
 			continue

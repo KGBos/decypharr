@@ -225,6 +225,11 @@ type RepairConfig struct {
 	Arrs                  []string     `json:"arrs,omitempty"`
 	AutoRepair            bool         `json:"auto_repair,omitempty"`
 
+	// MaxReacquisitionsPerRun caps how many Arr reacquisitions one repair
+	// sweep may queue when AutoRepair is on. Broken files past the cap are
+	// still reported and are picked up by a later sweep. 0 means no cap.
+	MaxReacquisitionsPerRun int `json:"max_reacquisitions_per_run,omitempty"`
+
 	// VerifyContent makes NZB probes also read each media file's head through
 	// the streaming stack and check for a valid container signature, catching
 	// files whose articles exist but were assembled wrong. Costs one article
@@ -244,7 +249,7 @@ type RepairConfig struct {
 func (r RepairConfig) IsZero() bool {
 	return !r.Enabled && r.Source == "" && r.Schedule == "" && r.Workers == 0 &&
 		r.NNTPConnectionPercent == 0 && r.Strategy == "" && r.RecheckInterval == "" && len(r.Arrs) == 0 &&
-		!r.AutoRepair && r.StopSchedule == ""
+		!r.AutoRepair && r.MaxReacquisitionsPerRun == 0 && r.StopSchedule == ""
 }
 
 type Config struct {

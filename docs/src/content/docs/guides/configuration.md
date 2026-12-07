@@ -447,6 +447,7 @@ move the cache to another filesystem.
 | `recheck_interval`        | How long a healthy entry stays fresh before becoming a candidate again     | `168h`      |
 | `arrs`                    | Optional Arr filter when `source=arr`. Empty = all eligible                | `[]`        |
 | `auto_repair`             | When `true`, broken Arr-managed files are deleted and searched again through Arr | `false` |
+| `max_reacquisitions_per_run` | With `auto_repair`, the most Arr re-searches one sweep may queue. Broken files past the cap stay reported and wait for a later sweep, so a mass provider loss cannot start a re-search storm. `0` means no cap | `0` |
 | `nntp_connection_percent` | Share of NNTP connections probes may use, to avoid starving downloads      | `20`        |
 
 See the [Health Checker & Repair guide](../repair/) for the full model, API, and Browse-page integration.

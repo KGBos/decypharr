@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -106,6 +107,9 @@ type Service struct {
 	stopScheduled  bool
 	activeStopFunc func()
 	runWG          sync.WaitGroup
+
+	// budgets holds each active run's reacquisition budget, keyed by run ID.
+	budgets *xsync.Map[string, *reacquireBudget]
 }
 
 // New builds a repair service from its dependencies.
@@ -121,6 +125,7 @@ func New(deps Dependencies) *Service {
 		hearsay:       deps.Hearsay,
 		logger:        logger.New("repair"),
 		parentCtx:     context.Background(),
+		budgets:       xsync.NewMap[string, *reacquireBudget](),
 	}
 }
 
