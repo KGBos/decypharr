@@ -178,7 +178,10 @@ jobs:
             LATEST="--latest=false"
           fi
 
+          # Tag the commit this run built. Without --target, gh tags the
+          # default branch (master), so the tag would name other code.
           gh release create "$TAG" dist/* \
+            --target "$GITHUB_SHA" \
             --title "decypharr ${TAG}" \
             --generate-notes \
             "$LATEST" \
