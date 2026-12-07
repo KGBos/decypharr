@@ -1735,6 +1735,14 @@ fe80::/10</textarea>
                             </div>
 
                             <div>
+                                <label class="label" for="repair.max_reacquisitions_per_run">
+                                    <span class="font-medium" title="Most Arr re-searches one sweep may queue when auto-repair is on. Broken files past the cap stay listed and wait for a later sweep. Empty or 0 means no cap.">Max re-searches per sweep</span>
+                                </label>
+                                <input type="number" min="0" class="input w-full" name="repair.max_reacquisitions_per_run"
+                                       id="repair.max_reacquisitions_per_run" placeholder="No cap">
+                            </div>
+
+                            <div>
                                 <label class="label" for="repair.nntp_connection_percent">
                                     <span class="font-medium">NNTP repair connections (%)</span>
                                 </label>

@@ -107,6 +107,7 @@ func (r *Service) finalizeRun(run *storage.RepairRun, status storage.RepairRunSt
 		}
 	}
 
+	r.dropBudget(run)
 	run.Status = status
 	run.Stage = storage.RepairStageDone
 	run.CompletedAt = time.Now()
