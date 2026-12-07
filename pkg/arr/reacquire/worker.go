@@ -51,6 +51,7 @@ func (s *Service) enqueue(request Request, binding Binding) (*Job, error) {
 	s.jobsMu.Lock()
 	if id, exists := s.activeReacquisitions[key]; exists {
 		job := cloneJob(s.jobs[id])
+		job.Reused = true
 		s.jobsMu.Unlock()
 		return &job, nil
 	}
@@ -63,6 +64,7 @@ func (s *Service) enqueue(request Request, binding Binding) (*Job, error) {
 			if existing.ArrName == binding.ArrName && existing.ArrFileID == binding.ArrFileID &&
 				existing.ArrInstanceFingerprint == binding.ArrInstanceFingerprint {
 				job := cloneJob(active)
+				job.Reused = true
 				s.jobsMu.Unlock()
 				return &job, nil
 			}

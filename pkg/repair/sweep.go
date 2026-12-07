@@ -85,6 +85,7 @@ func (r *Service) executeSweep(ctx context.Context, run *storage.RepairRun, opts
 		Int("healthy", run.Stats.Healthy).
 		Int("repaired", run.Stats.Repaired).
 		Int("repair_failed", run.Stats.RepairFailed).
+		Int("repair_deferred", run.Stats.RepairDeferred).
 		Msg("Sweep: completed")
 }
 

@@ -334,6 +334,10 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 			invalid = true
 			return fmt.Errorf("invalid hearsay blocklist: %w", err)
 		}
+		if next.Repair.MaxReacquisitionsPerRun < 0 {
+			invalid = true
+			return fmt.Errorf("invalid repair.max_reacquisitions_per_run (must be 0 or greater)")
+		}
 		next.Auth = current.Auth
 		next.SessionSecret = current.SessionSecret
 		next.UseAuth = current.UseAuth
@@ -467,6 +471,10 @@ func (s *Server) handleUpdateRepairConfig(w http.ResponseWriter, r *http.Request
 	}
 	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
 		http.Error(w, "Invalid nntp_connection_percent (must be between 0 and 100)", http.StatusBadRequest)
+		return
+	}
+	if req.MaxReacquisitionsPerRun < 0 {
+		http.Error(w, "Invalid max_reacquisitions_per_run (must be 0 or greater)", http.StatusBadRequest)
 		return
 	}
 

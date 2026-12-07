@@ -143,3 +143,48 @@ func TestUpdateConfigRejectsInvalidHearsayBlocklist(t *testing.T) {
 		t.Fatal("invalid blocklist was saved")
 	}
 }
+
+func TestUpdateConfigValidatesRepairMaxReacquisitionsPerRun(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	mgr := manager.New()
+	t.Cleanup(func() { _ = mgr.Stop() })
+	server := &Server{manager: mgr}
+
+	res := httptest.NewRecorder()
+	server.handleUpdateRepairConfig(res, httptest.NewRequest(http.MethodPut, "/api/repair/config", strings.NewReader(`{"max_reacquisitions_per_run":-1}`)))
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("PUT /api/repair/config negative status=%d body=%s, want 400", res.Code, res.Body.String())
+	}
+	if got := config.Get().Repair.MaxReacquisitionsPerRun; got != 0 {
+		t.Fatalf("negative repair cap was saved: %d", got)
+	}
+
+	res = httptest.NewRecorder()
+	server.handleUpdateConfig(res, httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"repair":{"max_reacquisitions_per_run":-1}}`)))
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/config negative status=%d body=%s, want 400", res.Code, res.Body.String())
+	}
+	if got := config.Get().Repair.MaxReacquisitionsPerRun; got != 0 {
+		t.Fatalf("negative repair cap was saved via POST /api/config: %d", got)
+	}
+
+	res = httptest.NewRecorder()
+	server.handleUpdateRepairConfig(res, httptest.NewRequest(http.MethodPut, "/api/repair/config", strings.NewReader(`{"max_reacquisitions_per_run":5}`)))
+	if res.Code != http.StatusOK {
+		t.Fatalf("PUT /api/repair/config valid status=%d body=%s, want 200", res.Code, res.Body.String())
+	}
+	if got := config.Get().Repair.MaxReacquisitionsPerRun; got != 5 {
+		t.Fatalf("repair cap = %d, want 5", got)
+	}
+
+	res = httptest.NewRecorder()
+	server.handleUpdateConfig(res, httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"repair":{"max_reacquisitions_per_run":0}}`)))
+	if res.Code != http.StatusOK {
+		t.Fatalf("POST /api/config valid status=%d body=%s, want 200", res.Code, res.Body.String())
+	}
+	if got := config.Get().Repair.MaxReacquisitionsPerRun; got != 0 {
+		t.Fatalf("repair cap = %d, want 0", got)
+	}
+}

@@ -56,6 +56,7 @@ You can force a recheck on any one entry from the Browse UI or the API. This wor
     "recheck_interval": "168h",
     "arrs": [],
     "auto_repair": true,
+    "max_reacquisitions_per_run": 0,
     "verify_content": false,
     "notify_on_complete": false,
     "nntp_connection_percent": 20,
@@ -74,6 +75,7 @@ You can force a recheck on any one entry from the Browse UI or the API. This wor
 | `recheck_interval`        | How long a healthy entry's check stays fresh before it becomes a candidate again.        | `168h`      |
 | `arrs`                    | Optional filter when `source=arr`. Empty list means all eligible Arrs.                   | `[]`        |
 | `auto_repair`             | When `true`, broken Arr-managed files are deleted through Arr and searched again. When `false`, the sweep is detect-only. | `false` |
+| `max_reacquisitions_per_run` | Maximum Arr re-searches one repair run may queue when `auto_repair` (or manual fix) runs. Broken files past the cap stay reported and wait for a later sweep, preventing a mass provider loss from triggering a re-search storm. `0` means no cap. | `0` |
 | `verify_content`          | During NZB probes, also read each media file's head through the streaming stack and check for a valid container signature. Finds files whose articles exist but were assembled wrong. Downloads one article per file probed. | `false` |
 | `notify_on_complete`      | Send a notification when a sweep finishes.                                               | `false`     |
 | `nntp_connection_percent` | Percentage of NNTP connections the probe is allowed to use. Avoids starving downloads.   | `20`        |

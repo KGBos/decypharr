@@ -200,6 +200,10 @@ type Job struct {
 	UpdatedAt              time.Time  `json:"updatedAt"`
 	StartedAt              time.Time  `json:"startedAt,omitzero"`
 	CompletedAt            time.Time  `json:"completedAt,omitzero"`
+
+	// Reused reports that Reacquire or ReacquireLibraryFile attached to an
+	// already-active job instead of creating a new one.
+	Reused bool `json:"-"`
 }
 
 func cloneJob(job Job) Job {

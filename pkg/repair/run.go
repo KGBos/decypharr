@@ -152,11 +152,15 @@ func notificationEventFor(status storage.RepairRunStatus) config.NotificationEve
 
 func discordContextFor(run *storage.RepairRun) string {
 	const dateFmt = "2006-01-02 15:04:05"
+	deferred := ""
+	if run.Stats.RepairDeferred > 0 {
+		deferred = fmt.Sprintf(", deferred: %d", run.Stats.RepairDeferred)
+	}
 	return fmt.Sprintf(
-		"\n**Run**: %s\n**Trigger**: %s\n**Source**: %s\n**Status**: %s\n**Started**: %s\n**Completed**: %s\n**Probed**: %d (broken: %d, repaired: %d)\n",
+		"\n**Run**: %s\n**Trigger**: %s\n**Source**: %s\n**Status**: %s\n**Started**: %s\n**Completed**: %s\n**Probed**: %d (broken: %d, repaired: %d%s)\n",
 		run.ID, run.Trigger, run.Source, run.Status,
 		run.StartedAt.Format(dateFmt), run.CompletedAt.Format(dateFmt),
-		run.Stats.Probed, run.Stats.Broken, run.Stats.Repaired,
+		run.Stats.Probed, run.Stats.Broken, run.Stats.Repaired, deferred,
 	)
 }
 
