@@ -12,7 +12,6 @@ on:
 
 permissions:
   contents: write
-  packages: write
 
 env:
   LDFLAGS_PKG: github.com/sirrobot01/decypharr/pkg/version
@@ -25,9 +24,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
       tag: ${{ steps.meta.outputs.tag }}
-      ghcr_repo: ${{ steps.meta.outputs.ghcr_repo }}
     steps:
-      - uses: actions/checkout@v4
       - name: Extract version, channel, and tag
         id: meta
         run: |
@@ -50,11 +47,9 @@ jobs:
             VERSION="${BASE}-liteflix.${DATE}.${SHORT_SHA}"
             CHANNEL="stable"
           fi
-          GHCR_REPO="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
-          echo "ghcr_repo=${GHCR_REPO}" >> "$GITHUB_OUTPUT"
 
   # Build Linux binaries (CGO required for FUSE + rapidyenc)
   build-linux:
@@ -155,10 +150,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: [ prepare, build-linux, build-windows ]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -181,6 +172,7 @@ jobs:
           # Tag the commit this run built. Without --target, gh tags the
           # default branch (master), so the tag would name other code.
           gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "decypharr ${TAG}" \
             --generate-notes \

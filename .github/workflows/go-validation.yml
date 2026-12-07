@@ -57,6 +57,7 @@ jobs:
           ./pkg/debrid/providers/torbox
           ./pkg/manager/link
           ./pkg/mount/dfs/backend/hanwen
+          ./pkg/repair
 
       - name: Isolated FUSE lifecycle test
         run: |
