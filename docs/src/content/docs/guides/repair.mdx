@@ -28,6 +28,8 @@ When an entry's file set changes, its fingerprint is invalidated and the entry i
 
 A **sweep** is a single pass that selects candidate entries, probes them, and (when `auto_repair` is on) attempts to fix the broken ones. Sweeps are recorded as **runs** (history-only — you cannot create a run by hand).
 
+With auto repair enabled, a sweep attempts at most five direct torrent resubmissions. Each torrent hash counts once, even if the attempt fails. Torrents beyond the cap stay reported as broken for later sweeps. The separate Arr search budget still applies.
+
 A sweep does not scan your whole library every time. It selects only entries where:
 
 - status is not `healthy`, **or**
