@@ -85,6 +85,23 @@ func TestWriteTorrentAddErrorPreservesSemantics(t *testing.T) {
 			status: http.StatusServiceUnavailable,
 			code:   "provider_unavailable",
 		},
+		"not cached before outage": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+				customerror.NewError(errors.New("provider down"), http.StatusServiceUnavailable, "provider_unavailable", false, false),
+			)),
+			status: http.StatusServiceUnavailable,
+			code:   "provider_unavailable",
+		},
+		"not cached before untyped failure": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+				errors.New("connection reset"),
+			)),
+			status:    http.StatusBadGateway,
+			code:      "provider_error",
+			retryable: true,
+		},
 		"invalid input": {
 			err:       customerror.NewError(errors.New("bad magnet"), http.StatusBadRequest, "invalid_magnet", false, false).Permanent(),
 			status:    http.StatusBadRequest,
