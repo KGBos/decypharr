@@ -6,6 +6,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -35,8 +36,8 @@ func (r *Service) probeEntry(ctx context.Context, runID string, c *candidate, he
 	// Decide once whether the probe finished. A cancel that lands during
 	// auto-heal must not discard a verdict the heal already acted on.
 	interrupted := ctx.Err() != nil
-	if autoRepair && !interrupted {
-		r.autoHealResults(ctx, results, heal)
+	if autoRepair && !interrupted && repairProtocolMatches(r.effectiveProtocolScope(opts), config.ProtocolTorrent) {
+		h.TorrentDeferredSince = r.autoHealResults(ctx, results, heal, h.TorrentDeferredSince)
 	}
 	if interrupted {
 		// The probe was interrupted, so its results are not a verdict. Write

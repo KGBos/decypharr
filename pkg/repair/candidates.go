@@ -17,6 +17,8 @@ type candidate struct {
 	arrName    string
 	arrKind    storage.ArrKind
 	contentMap map[string]arr.ContentFile
+
+	deferredSince time.Time
 }
 
 func (r *Service) enumerateCandidates(ctx context.Context, cfg config.RepairConfig) (map[string]*candidate, []danglingArrFile, error) {
@@ -113,25 +115,34 @@ func (r *Service) filterDueCandidates(candidates map[string]*candidate, opts Run
 	return due, skipped
 }
 
-func (r *Service) orderCandidatesByLastChecked(due map[string]*candidate) []string {
+func (r *Service) orderSweepCandidates(due map[string]*candidate, prioritizeDeferred bool) []string {
 	type orderedCandidate struct {
-		name        string
-		lastChecked time.Time
+		name          string
+		lastChecked   time.Time
+		deferredSince time.Time
 	}
 	ordered := make([]orderedCandidate, 0, len(due))
-	for name := range due {
-		var lastChecked time.Time
+	for name, candidate := range due {
+		item := orderedCandidate{name: name}
 		if health, _ := r.storage.GetEntryHealth(name); health != nil {
-			lastChecked = health.LastCheckedAt
+			item.lastChecked = health.LastCheckedAt
+			if prioritizeDeferred {
+				for _, since := range health.TorrentDeferredSince {
+					if compareDeferred(since, item.deferredSince) < 0 {
+						item.deferredSince = since
+					}
+				}
+			}
 		}
-		ordered = append(ordered, orderedCandidate{name: name, lastChecked: lastChecked})
+		candidate.deferredSince = item.deferredSince
+		ordered = append(ordered, item)
 	}
 	slices.SortFunc(ordered, func(a, b orderedCandidate) int {
-		if !a.lastChecked.Equal(b.lastChecked) {
-			if a.lastChecked.Before(b.lastChecked) {
-				return -1
-			}
-			return 1
+		if order := compareDeferred(a.deferredSince, b.deferredSince); order != 0 {
+			return order
+		}
+		if order := a.lastChecked.Compare(b.lastChecked); order != 0 {
+			return order
 		}
 		return cmp.Compare(a.name, b.name)
 	})
@@ -140,6 +151,16 @@ func (r *Service) orderCandidatesByLastChecked(due map[string]*candidate) []stri
 		names[i] = candidate.name
 	}
 	return names
+}
+
+func compareDeferred(a, b time.Time) int {
+	if a.IsZero() && !b.IsZero() {
+		return 1
+	}
+	if !a.IsZero() && b.IsZero() {
+		return -1
+	}
+	return a.Compare(b)
 }
 
 func orderedFilenames(item *storage.EntryItem) []string {
