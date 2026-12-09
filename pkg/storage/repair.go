@@ -243,6 +243,9 @@ type EntryHealth struct {
 	BrokenFiles   []BrokenFile    `json:"broken_files,omitempty"`
 	FailureReason string          `json:"failure_reason,omitempty"`
 
+	// When each pending torrent first reached the direct resubmit cap.
+	TorrentDeferredSince map[string]time.Time `json:"torrent_deferred_since,omitempty"`
+
 	Dirty       bool   `json:"dirty"`
 	DirtyReason string `json:"dirty_reason,omitempty"`
 

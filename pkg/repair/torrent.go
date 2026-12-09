@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
@@ -104,27 +106,47 @@ func (r *Service) probeTorrentFileByUnrestrict(ctx context.Context, entry *stora
 	return result
 }
 
-func (r *Service) autoHealResults(ctx context.Context, results []fileResult, heal *errorCache) {
+func (r *Service) autoHealResults(ctx context.Context, results []fileResult, heal *errorCache, previous map[string]time.Time) map[string]time.Time {
 	byHash := make(map[string][]int)
 	for i, result := range results {
 		if result.broken && result.protocol == config.ProtocolTorrent && result.infoHash != "" {
 			byHash[result.infoHash] = append(byHash[result.infoHash], i)
 		}
 	}
-	for infoHash, indices := range byHash {
+	hashes := slices.Collect(maps.Keys(byHash))
+	slices.SortFunc(hashes, func(a, b string) int {
+		if order := compareDeferred(previous[a], previous[b]); order != 0 {
+			return order
+		}
+		return cmp.Compare(a, b)
+	})
+	var deferred map[string]time.Time
+	now := time.Now()
+	for _, infoHash := range hashes {
 		entry, err := r.storage.Get(infoHash)
 		if err != nil || entry == nil {
 			continue
 		}
 		if err := heal.do(infoHash, func() error { return r.backend.ReinsertEntry(ctx, entry) }); err != nil {
+			if errors.Is(err, errTorrentResubmitLimit) {
+				if deferred == nil {
+					deferred = make(map[string]time.Time)
+				}
+				since := previous[infoHash]
+				if since.IsZero() {
+					since = now
+				}
+				deferred[infoHash] = since
+			}
 			continue
 		}
-		for _, i := range indices {
+		for _, i := range byHash[infoHash] {
 			results[i].broken = false
 			results[i].healthy = true
 			results[i].reason = "repaired"
 		}
 	}
+	return deferred
 }
 
 func (r *Service) brokenFiles(candidate *candidate, results []fileResult) []storage.BrokenFile {

@@ -158,6 +158,85 @@ func TestDirectTorrentResubmitsPerSweep(t *testing.T) {
 	}
 }
 
+func TestDirectTorrentResubmitsRotateAcrossSweeps(t *testing.T) {
+	original := config.Get().Repair
+	if _, err := config.Update(func(c *config.Config) error {
+		c.Repair.Source = config.RepairSourceManaged
+		c.Repair.Workers = 1
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := config.Update(func(c *config.Config) error {
+			c.Repair = original
+			return nil
+		}); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name  string
+		sizes []int
+	}{
+		{name: "across entries", sizes: []int{1, 1, 1, 1, 1, 1}},
+		{name: "within an entry", sizes: []int{10}},
+		{name: "large entry followed by another entry", sizes: []int{11, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newRepairTestStorage(t)
+			total := 0
+			for j, size := range tc.sizes {
+				name := fmt.Sprintf("release-%d", j)
+				for range size {
+					total++
+					hash := fmt.Sprintf("%040x", total)
+					file := fmt.Sprintf("video-%02d.mkv", total)
+					if err := store.AddOrUpdate(&storage.Entry{
+						InfoHash: hash, Name: name, Protocol: config.ProtocolTorrent, ActiveProvider: "removed",
+						Files: map[string]*storage.File{file: {Name: file, InfoHash: hash}},
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var attempts []string
+			backend := &removedProviderBackend{reinsert: func(entry *storage.Entry) error {
+				attempts = append(attempts, entry.InfoHash)
+				return errors.New("resubmit failed")
+			}}
+			seen := make(map[string]bool)
+			for i, autoRepair := range []bool{true, false, true, true, true} {
+				// Reload sweep state from storage with a new service each time.
+				service := New(Dependencies{Storage: store, Backend: backend})
+				run := &storage.RepairRun{ID: fmt.Sprintf("run-%d", i)}
+				attempts = nil
+				service.executeSweep(t.Context(), run, RunOptions{AutoRepair: &autoRepair}, nil)
+				if run.Status != storage.RepairRunCompleted || run.Stats.Broken != len(tc.sizes) {
+					t.Fatalf("run %d: status %s, stats %+v", i, run.Status, run.Stats)
+				}
+				want := 0
+				if autoRepair {
+					want = maxTorrentResubmitsPerRun
+				}
+				if len(attempts) != want {
+					t.Fatalf("run %d: %d attempts, want %d", i, len(attempts), want)
+				}
+				for _, hash := range attempts {
+					seen[hash] = true
+				}
+				if i == 2 && len(seen) != min(total, 2*maxTorrentResubmitsPerRun) {
+					t.Fatalf("after two repair sweeps, only %d of %d torrents had a turn", len(seen), total)
+				}
+			}
+			if len(seen) != total {
+				t.Fatalf("after four repair sweeps, only %d of %d torrents had a turn", len(seen), total)
+			}
+		})
+	}
+}
+
 type repairProbeClient struct {
 	debrid.Client
 	provider string

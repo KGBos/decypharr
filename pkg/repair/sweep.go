@@ -53,7 +53,7 @@ func (r *Service) executeSweep(ctx context.Context, run *storage.RepairRun, opts
 	run.Stats.Candidates = len(due)
 	run.Stats.SkippedFresh = skipped
 
-	names := r.orderCandidatesByLastChecked(due)
+	names := r.orderSweepCandidates(due, autoRepair && repairProtocolMatches(protocolScope, config.ProtocolTorrent))
 
 	run.Stage = storage.RepairStageProbing
 	r.saveRun(run)
@@ -131,12 +131,12 @@ func (r *Service) probeAndHealCandidates(ctx context.Context, run *storage.Repai
 	g.SetLimit(max(1, r.workers()))
 	nzb := newNZBProber(r.usenet)
 
-	for _, name := range names {
+	for i, name := range names {
 		c := candidates[name]
 		if c == nil {
 			continue
 		}
-		g.Go(func() error {
+		probe := func() error {
 			if gctx.Err() != nil {
 				return gctx.Err()
 			}
@@ -168,7 +168,15 @@ func (r *Service) probeAndHealCandidates(ctx context.Context, run *storage.Repai
 			c.item = nil
 			c.contentMap = nil
 			return nil
-		})
+		}
+		// Give the oldest waiting entry a turn before faster probes can take every slot.
+		if i == 0 && !c.deferredSince.IsZero() {
+			if err := probe(); err != nil {
+				return err
+			}
+			continue
+		}
+		g.Go(probe)
 	}
 	return g.Wait()
 }
