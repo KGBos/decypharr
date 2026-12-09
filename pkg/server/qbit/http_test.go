@@ -64,7 +64,7 @@ func TestWriteTorrentAddErrorPreservesSemantics(t *testing.T) {
 		},
 		"not cached": {
 			err:       fmt.Errorf("status: %w", customerror.TorrentNotCachedError),
-			status:    http.StatusNotFound,
+			status:    http.StatusConflict,
 			code:      "torrent_not_cached",
 			retryable: true,
 		},

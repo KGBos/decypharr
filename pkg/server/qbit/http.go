@@ -189,6 +189,14 @@ func writeTorrentAddError(w http.ResponseWriter, err error) {
 		response.Permanent = typed.IsPermanent()
 	}
 
+	// Sonarr/Radarr/Whisparr treat any non-2xx from /torrents/add as "client
+	// unavailable" and park every remaining torrent release of the run as
+	// pending. Only 409 Conflict maps to a per-release rejection, so an uncached
+	// release is skipped and the next candidate is tried.
+	if errors.Is(err, customerror.TorrentNotCachedError) {
+		status = http.StatusConflict
+	}
+
 	utils.JSONResponse(w, response, status)
 }
 
