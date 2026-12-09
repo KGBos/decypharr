@@ -192,12 +192,38 @@ func writeTorrentAddError(w http.ResponseWriter, err error) {
 	// Sonarr/Radarr/Whisparr treat any non-2xx from /torrents/add as "client
 	// unavailable" and park every remaining torrent release of the run as
 	// pending. Only 409 Conflict maps to a per-release rejection, so an uncached
-	// release is skipped and the next candidate is tried.
-	if errors.Is(err, customerror.TorrentNotCachedError) {
+	// release is skipped and the next candidate is tried. Only do this when
+	// every provider attempt was a cache miss, so an outage stays retryable.
+	if onlyNotCached(err) {
 		status = http.StatusConflict
 	}
 
 	utils.JSONResponse(w, response, status)
+}
+
+// onlyNotCached reports whether err, including every branch of a joined
+// error, ends in TorrentNotCachedError.
+func onlyNotCached(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		errs := joined.Unwrap()
+		if len(errs) == 0 {
+			return false
+		}
+		for _, e := range errs {
+			if !onlyNotCached(e) {
+				return false
+			}
+		}
+		return true
+	}
+	next := errors.Unwrap(err)
+	if next == nil {
+		return errors.Is(err, customerror.TorrentNotCachedError)
+	}
+	if errors.Is(err, customerror.TorrentNotCachedError) && !errors.Is(next, customerror.TorrentNotCachedError) {
+		return true
+	}
+	return onlyNotCached(next)
 }
 
 func (q *QBit) handleTorrentsDelete(w http.ResponseWriter, r *http.Request) {
