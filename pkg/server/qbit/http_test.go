@@ -64,8 +64,42 @@ func TestWriteTorrentAddErrorPreservesSemantics(t *testing.T) {
 		},
 		"not cached": {
 			err:       fmt.Errorf("status: %w", customerror.TorrentNotCachedError),
-			status:    http.StatusNotFound,
+			status:    http.StatusConflict,
 			code:      "torrent_not_cached",
+			retryable: true,
+		},
+		"every provider not cached": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+				fmt.Errorf("rd: abc recently proven not cached, skipping submit: %w", customerror.TorrentNotCachedError),
+			)),
+			status:    http.StatusConflict,
+			code:      "torrent_not_cached",
+			retryable: true,
+		},
+		"outage alongside not cached": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				customerror.NewError(errors.New("provider down"), http.StatusServiceUnavailable, "provider_unavailable", false, false),
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+			)),
+			status: http.StatusServiceUnavailable,
+			code:   "provider_unavailable",
+		},
+		"not cached before outage": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+				customerror.NewError(errors.New("provider down"), http.StatusServiceUnavailable, "provider_unavailable", false, false),
+			)),
+			status: http.StatusServiceUnavailable,
+			code:   "provider_unavailable",
+		},
+		"not cached before untyped failure": {
+			err: fmt.Errorf("failed to process torrent: %w", errors.Join(
+				fmt.Errorf("torbox: %w", customerror.TorrentNotCachedError),
+				errors.New("connection reset"),
+			)),
+			status:    http.StatusBadGateway,
+			code:      "provider_error",
 			retryable: true,
 		},
 		"invalid input": {
