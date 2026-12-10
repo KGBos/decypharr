@@ -2,6 +2,8 @@ package vfs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1285,7 +1287,7 @@ func (item *CacheItem) ReadAt(p []byte, off int64) (int, error) {
 // ReadAtContext reads from the sparse file, downloading if needed.
 // Respects ctx cancellation so callers (e.g. FUSE handles with a read timeout)
 // are not left blocked indefinitely when the client disconnects.
-func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (n int, err error) {
 	if off < 0 {
 		return 0, fs.ErrInvalid
 	}
@@ -1309,7 +1311,15 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 	// the pool's disk backstop.
 	item.buf.SetReadHead(off)
 
-	if item.buf.HasRange(off, readSize) {
+	hit := item.buf.HasRange(off, readSize)
+	if item.cache.logger.GetLevel() <= zerolog.TraceLevel && zerolog.GlobalLevel() <= zerolog.TraceLevel && item.entry != nil {
+		if file := item.entry.Files[item.filename]; file != nil && file.ID != "" {
+			id := file.ID
+			start := time.Now()
+			defer func() { item.traceRead(id, off, readSize, hit, start, n, err) }()
+		}
+	}
+	if hit {
 		// Warm: serve from the buffer without touching the coordinator lock,
 		// and extend the download frontier only every readAheadPokeInterval.
 		item.cache.RecordCacheHit()
@@ -1329,7 +1339,7 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 	// We do NOT fadvise(DONTNEED) the range just read — that defeats kernel
 	// readahead and hurts prefetch. DropBehindMargin drops well behind the read
 	// head instead, keeping the bytes on disk for a longer seek-back.
-	n, err := item.buf.ReadAt(p, off)
+	n, err = item.buf.ReadAt(p, off)
 	if err == nil || errors.Is(err, io.EOF) {
 		item.buf.SetReadHead(off + int64(n))
 		if margin := item.cache.config.DropBehindMargin; margin > 0 {
@@ -1340,6 +1350,30 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 		return n, fmt.Errorf("buffer reported missing range at %d+%d: %w", off, len(p), err)
 	}
 	return n, err
+}
+
+func (item *CacheItem) traceRead(fileID string, offset, size int64, hit bool, start time.Time, n int, err error) {
+	cacheResult := "miss"
+	if hit {
+		cacheResult = "hit"
+	}
+	outcome := "ok"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		outcome = "timeout"
+	case errors.Is(err, context.Canceled):
+		outcome = "canceled"
+	case errors.Is(err, io.EOF) || (err == nil && int64(n) < size):
+		outcome = "eof"
+	case err != nil:
+		outcome = "error"
+	}
+	// Use the cache logger, which has no per-item names, and omit raw errors.
+	id := sha256.Sum256([]byte(fileID))
+	item.cache.logger.Trace().Str("file_id_hash", hex.EncodeToString(id[:])).
+		Int64("offset", offset).Int64("size", size).Str("cache", cacheResult).
+		Int64("started_unix_us", start.UnixMicro()).Int64("elapsed_us", time.Since(start).Microseconds()).
+		Int("bytes_read", n).Str("outcome", outcome).Msg("DFS read")
 }
 
 // WriteAtNoOverwrite writes only the bytes in p that aren't already cached.
