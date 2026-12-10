@@ -120,12 +120,16 @@ func (r *Service) orderSweepCandidates(due map[string]*candidate, prioritizeDefe
 		name          string
 		lastChecked   time.Time
 		deferredSince time.Time
+		lastRepairAt  time.Time
 	}
 	ordered := make([]orderedCandidate, 0, len(due))
 	for name, candidate := range due {
 		item := orderedCandidate{name: name}
 		if health, _ := r.storage.GetEntryHealth(name); health != nil {
 			item.lastChecked = health.LastCheckedAt
+			if health.Status == storage.HealthBroken && !health.LastRepairAt.IsZero() {
+				item.lastRepairAt = health.LastRepairAt
+			}
 			if prioritizeDeferred {
 				for _, since := range health.TorrentDeferredSince {
 					if compareDeferred(since, item.deferredSince) < 0 {
@@ -139,6 +143,9 @@ func (r *Service) orderSweepCandidates(due map[string]*candidate, prioritizeDefe
 	}
 	slices.SortFunc(ordered, func(a, b orderedCandidate) int {
 		if order := compareDeferred(a.deferredSince, b.deferredSince); order != 0 {
+			return order
+		}
+		if order := compareLastRepair(a.lastRepairAt, b.lastRepairAt); order != 0 {
 			return order
 		}
 		if order := a.lastChecked.Compare(b.lastChecked); order != 0 {
@@ -159,6 +166,19 @@ func compareDeferred(a, b time.Time) int {
 	}
 	if !a.IsZero() && b.IsZero() {
 		return -1
+	}
+	return a.Compare(b)
+}
+
+// compareLastRepair orders never-repaired candidates (zero LastRepairAt,
+// including healthy and broken-but-never-repaired entries) before
+// already-repaired broken entries, oldest repair first within the latter.
+func compareLastRepair(a, b time.Time) int {
+	if a.IsZero() && !b.IsZero() {
+		return -1
+	}
+	if !a.IsZero() && b.IsZero() {
+		return 1
 	}
 	return a.Compare(b)
 }

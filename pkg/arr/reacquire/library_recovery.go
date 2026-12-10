@@ -48,6 +48,7 @@ func (s *Service) ReacquireLibraryFile(ctx context.Context, request LibraryReque
 	job := cloneJob(s.jobs[id])
 	s.jobsMu.RUnlock()
 	if exists {
+		job.Reused = true
 		return &job, nil
 	}
 	current, found, err := s.arrs.LibraryFile(ctx, instance.Name, request.ArrFileID)

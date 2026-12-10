@@ -66,6 +66,9 @@ func TestLibraryRecoveryUsesDurableJobsAndWaitsForReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if job.Reused {
+		t.Fatal("new library recovery job marked Reused = true")
+	}
 	if !service.runJob(t.Context(), NewHandler(registry), *job) {
 		t.Fatal("job failed to run")
 	}
@@ -93,7 +96,7 @@ func TestLibraryRecoveryUsesDurableJobsAndWaitsForReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	duplicate, err := reopened.ReacquireLibraryFile(t.Context(), request)
-	if err != nil || duplicate.ID != job.ID {
+	if err != nil || duplicate.ID != job.ID || !duplicate.Reused {
 		t.Fatalf("duplicate after delete/restart = %v, %v", duplicate, err)
 	}
 	binding := job.Bindings[0]
@@ -104,7 +107,7 @@ func TestLibraryRecoveryUsesDurableJobsAndWaitsForReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	duplicate, err = reopened.Reacquire(Request{EntryID: binding.EntryID, FileID: binding.EntryFileID, Cause: CauseStream})
-	if err != nil || duplicate.ID != job.ID {
+	if err != nil || duplicate.ID != job.ID || !duplicate.Reused {
 		t.Fatalf("indexed duplicate = %v, %v", duplicate, err)
 	}
 	imported.Store(true)

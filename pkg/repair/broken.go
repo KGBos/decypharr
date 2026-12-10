@@ -145,6 +145,7 @@ func (r *Service) FixBroken(ctx context.Context, names []string) (*storage.Repai
 			Int("candidates", run.Stats.Candidates).
 			Int("repaired", run.Stats.Repaired).
 			Int("repair_failed", run.Stats.RepairFailed).
+			Int("repair_deferred", run.Stats.RepairDeferred).
 			Msg("FixBroken: completed")
 	})
 	return run, nil

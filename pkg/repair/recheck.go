@@ -51,6 +51,7 @@ func (r *Service) RecheckEntry(ctx context.Context, entryName string, fix bool) 
 			return
 		}
 		pseudo := &storage.RepairRun{ID: runID, Stats: storage.RepairRunStats{}}
+		defer r.dropBudget(pseudo)
 		var statsMu sync.Mutex
 		r.healBrokenEntry(ctx, pseudo, &statsMu, final)
 	})
@@ -178,6 +179,7 @@ func (r *Service) executeRecheckMedia(ctx context.Context, run *storage.RepairRu
 		Int("candidates", run.Stats.Candidates).
 		Int("broken", run.Stats.Broken).
 		Int("repaired", run.Stats.Repaired).
+		Int("repair_deferred", run.Stats.RepairDeferred).
 		Bool("fix", fix).
 		Msg("RecheckMedia: completed")
 }

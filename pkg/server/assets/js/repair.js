@@ -204,6 +204,7 @@ class RepairManager {
                 <div class="${stats.healthy ? 'text-success' : ''}">Healthy: <strong>${stats.healthy ?? 0}</strong></div>
                 <div class="${stats.repaired ? 'text-success' : ''}">Repaired: <strong>${stats.repaired ?? 0}</strong></div>
                 <div class="${stats.repair_failed ? 'text-error' : ''}">Repair fail: <strong>${stats.repair_failed ?? 0}</strong></div>
+                ${stats.repair_deferred ? `<div class="text-warning">Deferred: <strong>${stats.repair_deferred}</strong></div>` : ''}
             </div>
             ${run.error ? `<div class="mt-2 text-error text-xs">${this.escape(run.error)}</div>` : ''}
         `;
@@ -444,6 +445,7 @@ class RepairManager {
             ['repaired', 'Repaired'],
             ['cleared', 'Cleared'],
 			['repair_failed', 'Repair fail'],
+			['repair_deferred', 'Deferred'],
         ];
         container.innerHTML = '';
         for (const [k, label] of fields) {

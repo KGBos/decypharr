@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -38,6 +39,43 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 	}
 
 	budget := r.budgetFor(run)
+	var coveredArrFiles map[string]struct{}
+	var coveredEntryFiles map[string]struct{}
+	recordCovered := func(job *reacquire.Job) {
+		if job == nil {
+			return
+		}
+		for _, b := range job.Bindings {
+			if b.ArrFileID > 0 {
+				if coveredArrFiles == nil {
+					coveredArrFiles = make(map[string]struct{})
+				}
+				coveredArrFiles[b.ArrName+"\x00"+strconv.Itoa(b.ArrFileID)] = struct{}{}
+			}
+			if b.EntryID != "" && b.EntryFileID != "" {
+				if coveredEntryFiles == nil {
+					coveredEntryFiles = make(map[string]struct{})
+				}
+				coveredEntryFiles[b.EntryID+"\x00"+b.EntryFileID] = struct{}{}
+			}
+		}
+	}
+	isCovered := func(broken storage.BrokenFile) bool {
+		if broken.ArrFileID > 0 {
+			if _, ok := coveredArrFiles[broken.ArrName+"\x00"+strconv.Itoa(broken.ArrFileID)]; ok {
+				return true
+			}
+		}
+		if len(coveredEntryFiles) > 0 {
+			if entryID, fileID, err := r.resolveBrokenFile(broken); err == nil {
+				if _, ok := coveredEntryFiles[entryID+"\x00"+fileID]; ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	initiated := 0
 	failed := 0
 	deferred := 0
@@ -46,6 +84,14 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 			break
 		}
 		if broken.ArrName == "" || !r.reacquirable(broken) {
+			continue
+		}
+		if isCovered(broken) {
+			r.logger.Debug().
+				Str("arr", broken.ArrName).
+				Str("entry_id", broken.InfoHash).
+				Str("file", broken.FileName).
+				Msg("Repair: file already covered by queued Arr reacquisition")
 			continue
 		}
 		if !budget.take() {
@@ -61,24 +107,31 @@ func (r *Service) healBrokenEntry(ctx context.Context, run *storage.RepairRun, s
 		job, err := r.reacquireBrokenFile(ctx, broken)
 		if err != nil {
 			budget.release()
-		}
-		switch {
-		case err == nil:
-			initiated++
-			r.logger.Info().
-				Str("arr", broken.ArrName).
-				Str("entry_id", broken.InfoHash).
-				Str("file", broken.FileName).
-				Str("job_id", job.ID).
-				Msg("Repair: queued Arr reacquisition")
-		default:
 			failed++
 			r.logger.Warn().Err(err).
 				Str("arr", broken.ArrName).
 				Str("entry_id", broken.InfoHash).
 				Str("file", broken.FileName).
 				Msg("Repair: failed to queue Arr reacquisition")
+			continue
 		}
+		recordCovered(job)
+		if !budget.confirm(job) {
+			r.logger.Info().
+				Str("arr", broken.ArrName).
+				Str("entry_id", broken.InfoHash).
+				Str("file", broken.FileName).
+				Str("job_id", job.ID).
+				Msg("Repair: Arr reacquisition already active")
+			continue
+		}
+		initiated++
+		r.logger.Info().
+			Str("arr", broken.ArrName).
+			Str("entry_id", broken.InfoHash).
+			Str("file", broken.FileName).
+			Str("job_id", job.ID).
+			Msg("Repair: queued Arr reacquisition")
 	}
 
 	if initiated == 0 && failed == 0 && deferred == 0 {
@@ -142,6 +195,10 @@ func (r *Service) healDanglingArrFiles(ctx context.Context, run *storage.RepairR
 			budget.release()
 			run.Stats.RepairFailed++
 			log.Warn().Err(err).Msg("Repair: failed to queue Arr reacquisition for removed entry")
+			continue
+		}
+		if !budget.confirm(job) {
+			log.Info().Str("job_id", job.ID).Msg("Repair: Arr reacquisition already active for removed entry")
 			continue
 		}
 		run.Stats.Repaired++

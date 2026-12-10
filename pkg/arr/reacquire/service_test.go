@@ -130,10 +130,20 @@ func TestServiceDeduplicatesAndPersistsReacquireJobs(t *testing.T) {
 	if err := service.UpsertBinding(broken); err != nil {
 		t.Fatal(err)
 	}
+	sibling := broken
+	sibling.EntryFileID = "broken-file-2"
+	sibling.ArrFileID = 42
+	sibling.LibraryPath = "/library/movie-part2.mkv"
+	if err := service.UpsertBinding(sibling); err != nil {
+		t.Fatal(err)
+	}
 	request := Request{EntryID: broken.EntryID, FileID: broken.EntryFileID, Cause: CauseStream}
 	first, err := service.Reacquire(request)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if first.Reused {
+		t.Fatal("newly created job marked Reused = true")
 	}
 	second, err := service.Reacquire(request)
 	if err != nil {
@@ -141,6 +151,16 @@ func TestServiceDeduplicatesAndPersistsReacquireJobs(t *testing.T) {
 	}
 	if first.ID != second.ID {
 		t.Fatalf("duplicate requests created jobs %q and %q", first.ID, second.ID)
+	}
+	if !second.Reused {
+		t.Fatal("deduplicated job was not marked Reused = true")
+	}
+	siblingJob, err := service.Reacquire(Request{EntryID: sibling.EntryID, FileID: sibling.EntryFileID, Cause: CauseStream})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if siblingJob.ID != first.ID || !siblingJob.Reused {
+		t.Fatalf("shared-download sibling = %+v, want reused job %q", siblingJob, first.ID)
 	}
 
 	select {
@@ -453,6 +473,9 @@ func TestWaitingJobExpiresAndReleasesDeduplicationKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if first.Reused {
+		t.Fatal("first job marked Reused = true")
+	}
 	waitForJobStatus(t, service, first.ID, StatusWaitingForImport)
 
 	service.now = func() time.Time { return base.Add(waitingTimeout + time.Minute) }
@@ -462,8 +485,8 @@ func TestWaitingJobExpiresAndReleasesDeduplicationKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.ID == first.ID {
-		t.Fatal("expired job retained the active deduplication key")
+	if second.ID == first.ID || second.Reused {
+		t.Fatalf("expired job retained active deduplication key: second=%+v first=%q", second, first.ID)
 	}
 }
 
