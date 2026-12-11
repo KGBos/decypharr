@@ -1,11 +1,10 @@
 name: Release
 
+# master is frozen: liteflix releases are built only from kgbos/v* branches
+# (see that branch's release.yml). Pushes and tags here must not release, or
+# a build without the liteflix patches looks like the newest release.
 on:
-  push:
-    branches:
-      - master
-    tags:
-      - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write

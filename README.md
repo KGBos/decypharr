@@ -1,5 +1,8 @@
 # Decypharr
 
+> [!IMPORTANT]
+> **KGBos fork:** this `master` branch is frozen and does not build releases. The liteflix patch line is `kgbos/v2.7.2` (upstream v2.7.2 plus labelled patches), the default branch. Open PRs and deploy releases from there.
+
 ![ui](docs/src/assets/images/index.png)
 
 **Decypharr** is a **Media Gateway** for Debrid services and Usenet written in Go.
