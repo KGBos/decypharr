@@ -168,6 +168,90 @@ func TestSubmitClassificationByCacheStateNotArrFlag(t *testing.T) {
 	}
 }
 
+// If TorBox rejects a cached-only create as DOWNLOAD_NOT_CACHED even
+// though the pre-check just reported a hit (availability changed between
+// the two calls), an uncached-allowed submission retries once through the
+// uncached quota without the cached-only flag. A cached-only submission
+// gets no retry.
+func TestCachedCreateRaceFallsBackToUncachedWhenAllowed(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+
+	for _, tc := range []struct {
+		name             string
+		downloadUncached bool
+		wantCreates      int
+		wantErr          string
+	}{
+		{name: "uncached allowed retries once without the cached flag", downloadUncached: true, wantCreates: 2},
+		{name: "cached only does not retry", downloadUncached: false, wantCreates: 1, wantErr: "DOWNLOAD_NOT_CACHED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var forms []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/api/torrents/checkcached":
+					hash := r.URL.Query().Get("hash")
+					if hash == "race01" {
+						_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+					} else {
+						_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+					}
+				case "/api/torrents/createtorrent":
+					mu.Lock()
+					forms = append(forms, r.FormValue("add_only_if_cached"))
+					mu.Unlock()
+					if r.FormValue("add_only_if_cached") == "true" {
+						_, _ = fmt.Fprint(w, `{"success":false,"error":"DOWNLOAD_NOT_CACHED","data":null}`)
+						return
+					}
+					_, _ = fmt.Fprint(w, `{"success":true,"data":{"torrent_id":41,"hash":"race01"}}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+
+			tb := testTorbox(server.URL)
+			tb.uncachedLimiter = rate.NewLimiter(rate.Limit(1.0/3600), 1)
+			torrent := &types.Torrent{InfoHash: "race01", DownloadUncached: tc.downloadUncached, Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:race01"}}
+			got, err := tb.SubmitMagnet(torrent)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("SubmitMagnet() error = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil || got == nil || got.Id != "41" {
+				t.Fatalf("SubmitMagnet() = %#v, %v; want torrent 41 via the uncached fallback", got, err)
+			}
+
+			mu.Lock()
+			if len(forms) != tc.wantCreates {
+				t.Fatalf("create calls = %v, want %d calls", forms, tc.wantCreates)
+			}
+			if tc.downloadUncached && (forms[0] != "true" || forms[1] != "") {
+				t.Fatalf("create flags = %v, want [true \"\"] (cached attempt, then uncached retry)", forms)
+			}
+			mu.Unlock()
+
+			if tc.downloadUncached {
+				// The fallback spent the single quota token: a following
+				// true miss is paced and makes no create call.
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+				miss := &types.Torrent{InfoHash: "race02", DownloadUncached: true, Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:race02"}}
+				if _, err := tb.executeSubmission(ctx, miss, "race02"); err == nil || !strings.Contains(err.Error(), "uncached create paced") {
+					t.Fatalf("miss after fallback error = %v, want uncached pacing", err)
+				}
+				if len(forms) != tc.wantCreates {
+					t.Fatalf("paced miss created a torrent: flags = %v", forms)
+				}
+			}
+		})
+	}
+}
+
 func TestUncachedCreateRateConfig(t *testing.T) {
 	for _, tc := range []struct {
 		value string

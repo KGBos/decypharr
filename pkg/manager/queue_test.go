@@ -75,19 +75,37 @@ func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
 }
 
 // stalledDeleteProvider records provider deletions instead of calling a
-// real debrid service.
+// real debrid service. gone models the post-fix TorBox client contract: a
+// placement already deleted at the provider answers 404 there and counts
+// as successfully cleaned up here.
 type stalledDeleteProvider struct {
 	debrid.Client
-	mu      sync.Mutex
-	deleted []string
-	err     error
+	mu       sync.Mutex
+	deleted  []string
+	err      error
+	failOnce map[string]bool
+	gone     map[string]bool
 }
 
 func (p *stalledDeleteProvider) DeleteTorrent(torrentID string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.deleted = append(p.deleted, torrentID)
-	return p.err
+	if p.gone[torrentID] {
+		return nil
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if p.failOnce[torrentID] {
+		p.failOnce[torrentID] = false
+		return errors.New("provider unavailable")
+	}
+	if p.gone == nil {
+		p.gone = make(map[string]bool)
+	}
+	p.gone[torrentID] = true
+	return nil
 }
 
 func (p *stalledDeleteProvider) deletedIDs() []string {
@@ -235,6 +253,78 @@ func TestDeleteStalledPreservesSharedPlacement(t *testing.T) {
 	}
 	if _, err := queue.GetTorrent(sibling.InfoHash); err != nil {
 		t.Fatalf("sibling entry was removed: %v", err)
+	}
+}
+
+// A placement TorBox has already removed (expired, or deleted by an
+// earlier sweep) counts as cleaned up, so the stalled entry is removed in
+// the same sweep instead of being retained forever.
+func TestDeleteStalledAlreadyAbsentPlacementAllowsRemoval(t *testing.T) {
+	provider := &stalledDeleteProvider{gone: map[string]bool{"1701": true}}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Example.mkv",
+		Status:         debridTypes.TorrentStatusQueued,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 1 || got[0] != "1701" {
+		t.Fatalf("provider deletions = %v, want [1701]", got)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected stalled entry to be removed when its placement is already absent")
+	}
+}
+
+// Partial success must not trap the entry: sweep one deletes the first
+// placement at the provider but fails on the second, so the entry stays.
+// Sweep two finds the first placement already gone at the provider (404
+// counts as cleaned up) and the second now succeeding, and removes the
+// entry.
+func TestDeleteStalledSecondSweepAfterPartialSuccess(t *testing.T) {
+	provider := &stalledDeleteProvider{failOnce: map[string]bool{"1702": true}}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Example.mkv",
+		Status:         debridTypes.TorrentStatusQueued,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox":   {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+			"torbox-2": {Provider: "torbox", ID: "1702", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+	notPending := func(string) bool { return false }
+
+	if err := queue.DeleteStalled(notPending, m.deleteStalledPlacements); err == nil {
+		t.Fatal("first sweep error = nil, want the 1702 failure to retain the entry")
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err != nil {
+		t.Fatalf("entry removed after partial sweep failure: %v", err)
+	}
+
+	if err := queue.DeleteStalled(notPending, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("second sweep: %v", err)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected entry to be removed on the second sweep")
+	}
+
+	attempts := map[string]int{}
+	for _, id := range provider.deletedIDs() {
+		attempts[id]++
+	}
+	if attempts["1701"] != 2 || attempts["1702"] != 2 {
+		t.Fatalf("provider deletion attempts = %v, want 1701 and 1702 attempted once per sweep", attempts)
 	}
 }
 

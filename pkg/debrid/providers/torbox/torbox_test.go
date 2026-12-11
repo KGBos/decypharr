@@ -555,6 +555,41 @@ func TestDeleteTorrentUsesControlEndpoint(t *testing.T) {
 	}
 }
 
+// A torrent TorBox no longer has (expired, or deleted by an earlier sweep)
+// answers 404 on the control path. That is a confirmed absent placement:
+// the slot is already free, so the delete counts as done. Real failures
+// still error so callers can retry.
+func TestDeleteTorrentTreatsAlreadyAbsentAsDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "404 already absent counts as deleted", status: http.StatusNotFound},
+		{name: "500 server failure still errors", status: http.StatusInternalServerError, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/torrents/controltorrent" {
+					t.Errorf("path = %q, want /api/torrents/controltorrent", r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = fmt.Fprint(w, `{"success":false,"error":"ITEM_NOT_FOUND"}`)
+			}))
+			t.Cleanup(server.Close)
+
+			err := testTorbox(server.URL).DeleteTorrent("1701")
+			if tc.wantErr && err == nil {
+				t.Fatal("DeleteTorrent() error = nil, want failure for a real provider error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("DeleteTorrent() error = %v, want nil for an already absent torrent", err)
+			}
+		})
+	}
+}
+
 func TestDeleteTorrentPostsControlJSON(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
 
