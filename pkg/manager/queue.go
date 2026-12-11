@@ -170,8 +170,10 @@ func (q *Queue) DeleteWhere(category string, protocol config.Protocol, state sto
 // DeleteStalled removes entries older than remove_stalled_after that made no
 // progress. pending reports whether an entry still waits for a job worker;
 // those entries are kept. A Queued entry that is not pending is stuck, for
-// example in a provider "too many active downloads" retry loop.
-func (q *Queue) DeleteStalled(pending func(infoHash string) bool) error {
+// example in a provider "too many active downloads" retry loop. cleanup runs
+// before each matched entry is removed (for example to free its provider
+// slot); an entry whose cleanup fails stays queued for the next run.
+func (q *Queue) DeleteStalled(pending func(infoHash string) bool, cleanup func(t *storage.Entry) error) error {
 	cutoff := time.Now().Add(-q.removeStalledAfter)
 	return q.storage.DeleteWhereQueued(func(t *storage.Entry) bool {
 		if !t.AddedOn.Before(cutoff) {
@@ -189,7 +191,7 @@ func (q *Queue) DeleteStalled(pending func(infoHash string) bool) error {
 			return true
 		}
 		return false
-	}, nil)
+	}, cleanup)
 }
 
 func (q *Queue) Update(torrent *storage.Entry) error {

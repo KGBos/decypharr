@@ -1,12 +1,16 @@
 package manager
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
+	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -70,6 +74,78 @@ func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
 	return queue, entry, downloadedPath
 }
 
+// stalledDeleteProvider records provider deletions instead of calling a
+// real debrid service.
+type stalledDeleteProvider struct {
+	debrid.Client
+	mu      sync.Mutex
+	deleted []string
+	err     error
+}
+
+func (p *stalledDeleteProvider) DeleteTorrent(torrentID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deleted = append(p.deleted, torrentID)
+	return p.err
+}
+
+func (p *stalledDeleteProvider) deletedIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.deleted...)
+}
+
+// A stalled entry's provider placement is deleted before the entry is
+// removed, so the dead torrent frees its provider slot immediately. If the
+// provider deletion fails, the entry stays queued for the next sweep.
+func TestDeleteStalledDeletesProviderPlacement(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
+		removed   bool
+	}{
+		{name: "provider delete succeeds", removed: true},
+		{name: "provider delete fails keeps entry for retry", deleteErr: errors.New("provider unavailable"), removed: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config.Reset()
+			config.SetConfigPath(t.TempDir())
+			t.Cleanup(config.Reset)
+			queue, entry, _ := newQueueDeleteTest(t)
+			queue.removeStalledAfter = time.Hour
+			entry.Status = debridTypes.TorrentStatusQueued
+			entry.AddedOn = time.Now().Add(-2 * time.Hour)
+			entry.ActiveProvider = "torbox"
+			entry.Providers = map[string]*storage.ProviderEntry{
+				"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+			}
+			if err := queue.Update(entry); err != nil {
+				t.Fatalf("update queued entry: %v", err)
+			}
+
+			provider := &stalledDeleteProvider{err: tc.deleteErr}
+			m := &Manager{clients: xsync.NewMap[string, debrid.Client]()}
+			m.clients.Store("torbox", provider)
+
+			err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements)
+			if tc.deleteErr == nil && err != nil {
+				t.Fatalf("delete stalled: %v", err)
+			}
+			if tc.deleteErr != nil && err == nil {
+				t.Fatal("DeleteStalled() error = nil, want provider deletion failure")
+			}
+			if got := provider.deletedIDs(); len(got) != 1 || got[0] != "1701" {
+				t.Fatalf("provider deletions = %v, want [1701]", got)
+			}
+			_, getErr := queue.GetTorrent(entry.InfoHash)
+			if removed := getErr != nil; removed != tc.removed {
+				t.Fatalf("removed = %v, want %v (get err %v)", removed, tc.removed, getErr)
+			}
+		})
+	}
+}
+
 func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -91,7 +167,7 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 				t.Fatalf("update queued entry: %v", err)
 			}
 
-			if err := queue.DeleteStalled(func(string) bool { return tc.pending }); err != nil {
+			if err := queue.DeleteStalled(func(string) bool { return tc.pending }, nil); err != nil {
 				t.Fatalf("delete stalled: %v", err)
 			}
 			_, err := queue.GetTorrent(entry.InfoHash)
