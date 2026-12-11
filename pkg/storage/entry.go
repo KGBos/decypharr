@@ -125,35 +125,6 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 	return entries, err
 }
 
-// ListStrict is List, but a stored record that cannot be decoded is an
-// error instead of being silently skipped. Callers that must prove a
-// negative about the whole store (for example, that no library entry
-// backs a provider placement) fail closed on that error rather than
-// treating an unreadable record as absent. Internal "__" keys are not
-// entries and are skipped.
-func (s *Storage) ListStrict(filter func(*Entry) bool) ([]*Entry, error) {
-	var entries []*Entry
-
-	err := s.entries.ForEach(func(key string, value []byte) error {
-		if strings.HasPrefix(key, "__") {
-			return nil
-		}
-		var pb EntryProto
-		if err := proto.Unmarshal(value, &pb); err != nil {
-			return fmt.Errorf("decode entry %q: %w", key, err)
-		}
-		entry := ProtoToEntry(&pb)
-		if filter == nil || filter(entry) {
-			entries = append(entries, entry)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("scan entries: %w", err)
-	}
-	return entries, nil
-}
-
 // ForEach iterates over entries
 func (s *Storage) ForEach(fn func(*Entry) error) error {
 	return s.entries.ForEach(func(key string, value []byte) error {
