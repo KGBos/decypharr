@@ -96,9 +96,35 @@ func (p *stalledDeleteProvider) deletedIDs() []string {
 	return append([]string(nil), p.deleted...)
 }
 
-// A stalled entry's provider placement is deleted before the entry is
-// removed, so the dead torrent frees its provider slot immediately. If the
-// provider deletion fails, the entry stays queued for the next sweep.
+func newStalledCleanupTest(t *testing.T, provider *stalledDeleteProvider, entries ...*storage.Entry) (*Queue, *Manager) {
+	t.Helper()
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatalf("create storage: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close storage: %v", err)
+		}
+	})
+	queue := newQueue(store, "1h")
+	for _, entry := range entries {
+		if err := queue.Add(entry); err != nil {
+			t.Fatalf("add queued entry: %v", err)
+		}
+	}
+	m := &Manager{storage: store, clients: xsync.NewMap[string, debrid.Client]()}
+	m.clients.Store("torbox", provider)
+	return queue, m
+}
+
+// A stalled entry's unfinished, solely owned provider placement is deleted
+// before the entry is removed, so the dead torrent frees its provider slot
+// immediately. If the provider deletion fails, the entry stays queued for
+// the next sweep.
 func TestDeleteStalledDeletesProviderPlacement(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -109,24 +135,18 @@ func TestDeleteStalledDeletesProviderPlacement(t *testing.T) {
 		{name: "provider delete fails keeps entry for retry", deleteErr: errors.New("provider unavailable"), removed: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config.Reset()
-			config.SetConfigPath(t.TempDir())
-			t.Cleanup(config.Reset)
-			queue, entry, _ := newQueueDeleteTest(t)
-			queue.removeStalledAfter = time.Hour
-			entry.Status = debridTypes.TorrentStatusQueued
-			entry.AddedOn = time.Now().Add(-2 * time.Hour)
-			entry.ActiveProvider = "torbox"
-			entry.Providers = map[string]*storage.ProviderEntry{
-				"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
-			}
-			if err := queue.Update(entry); err != nil {
-				t.Fatalf("update queued entry: %v", err)
-			}
-
 			provider := &stalledDeleteProvider{err: tc.deleteErr}
-			m := &Manager{clients: xsync.NewMap[string, debrid.Client]()}
-			m.clients.Store("torbox", provider)
+			entry := &storage.Entry{
+				InfoHash:       "0123456789abcdef",
+				Name:           "Example.mkv",
+				Status:         debridTypes.TorrentStatusQueued,
+				AddedOn:        time.Now().Add(-2 * time.Hour),
+				ActiveProvider: "torbox",
+				Providers: map[string]*storage.ProviderEntry{
+					"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+				},
+			}
+			queue, m := newStalledCleanupTest(t, provider, entry)
 
 			err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements)
 			if tc.deleteErr == nil && err != nil {
@@ -143,6 +163,78 @@ func TestDeleteStalledDeletesProviderPlacement(t *testing.T) {
 				t.Fatalf("removed = %v, want %v (get err %v)", removed, tc.removed, getErr)
 			}
 		})
+	}
+}
+
+// A failed local import can leave an entry aged, zero-progress, and errored
+// while its provider placement is already completed and in use by the
+// library. Stall cleanup removes the local entry but must never delete
+// that completed placement from the provider.
+func TestDeleteStalledPreservesCompletedPlacement(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Season.mkv",
+		State:          storage.EntryStateError,
+		Status:         debridTypes.TorrentStatusError,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusDownloaded},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none for a completed placement", got)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected stalled entry to be removed locally")
+	}
+}
+
+// Split-season siblings share one provider ID. While another live entry
+// still references the placement, stall cleanup must not delete it from
+// the provider, even though the stalled entry's own placement is
+// unfinished.
+func TestDeleteStalledPreservesSharedPlacement(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	stalled := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Season 1.mkv",
+		Status:         debridTypes.TorrentStatusQueued,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusDownloading},
+		},
+	}
+	sibling := &storage.Entry{
+		InfoHash:       "fedcba9876543210",
+		Name:           "Season 2.mkv",
+		Status:         debridTypes.TorrentStatusDownloaded,
+		AddedOn:        time.Now(),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusDownloaded},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, stalled, sibling)
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none while a sibling references the placement", got)
+	}
+	if _, err := queue.GetTorrent(stalled.InfoHash); err == nil {
+		t.Fatal("expected stalled entry to be removed locally")
+	}
+	if _, err := queue.GetTorrent(sibling.InfoHash); err != nil {
+		t.Fatalf("sibling entry was removed: %v", err)
 	}
 }
 
