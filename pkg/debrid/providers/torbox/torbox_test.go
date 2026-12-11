@@ -24,6 +24,10 @@ func TestSubmitMagnetAcceptsDocumentedObjectResponse(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		_, _ = fmt.Fprint(w, `{"success":true,"detail":"Torrent Added Successfully","data":{"torrent_id":41,"hash":"AABBCC"}}`)
 	}))
 	t.Cleanup(server.Close)
@@ -47,6 +51,10 @@ func TestSubmitMagnetSelectsMatchingTorrentFromArrayResponse(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		_, _ = fmt.Fprint(w, `{"success":true,"detail":"Torrent Added Successfully","data":[{"id":7,"hash":"UNRELATED"},{"id":42,"hash":"aabbcc"}]}`)
 	}))
 	t.Cleanup(server.Close)
@@ -70,6 +78,10 @@ func TestSubmitMagnetRejectsArrayWithoutMatchingHash(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		_, _ = fmt.Fprint(w, `{"success":true,"detail":"Torrent Added Successfully","data":[{"id":7,"hash":"UNRELATED"}]}`)
 	}))
 	t.Cleanup(server.Close)
@@ -90,6 +102,10 @@ func TestSubmitMagnetIncludesSanitizedProviderError(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = fmt.Fprint(w, `{"success":false,"error":"BAD_REQUEST","detail":"magnet:?xt=urn:btih:SECRET is invalid","data":null}`)
 	}))
@@ -118,8 +134,12 @@ func TestSubmitMagnetPreservesStatusAndBodyOnExhaustedRetries(t *testing.T) {
 
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
+		attempts++
 		w.Header().Set("Retry-After", "5")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = fmt.Fprint(w, `{"success":false,"error":"RATE_LIMITED","detail":"Rate limit exceeded","data":null}`)
@@ -172,6 +192,10 @@ func TestSubmitMagnetHandlesChunkedErrorResponse(t *testing.T) {
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/torrents/checkcached" {
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		if flusher, ok := w.(http.Flusher); ok {
 			_, _ = fmt.Fprint(w, `{"success":false,"error":"BAD_REQUEST","detail":"chunked error body"}`)
@@ -202,6 +226,11 @@ func TestSubmitMagnetHandlesEmptyBodyErrorResponse(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/torrents/checkcached" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 	}))
 	t.Cleanup(server.Close)
@@ -237,7 +266,7 @@ func TestSubmitMagnetCachePreflight(t *testing.T) {
 		{name: "cached", checkBody: `{"success":true,"data":{"aabbcc":{"hash":"AABBCC","size":100}}}`, wantChecks: 1, wantCreates: 1},
 		{name: "cache check unavailable", checkStatus: http.StatusBadGateway, wantChecks: 1, wantError: "cache check failed"},
 		{name: "invalid cache result", checkBody: `{"success":false,"data":null}`, wantChecks: 1, wantError: "cache check failed"},
-		{name: "explicit uncached download", downloadUncached: true, wantCreates: 1},
+		{name: "uncached miss but allowed still creates", checkBody: `{"success":true,"data":{}}`, downloadUncached: true, wantChecks: 1, wantCreates: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checks, creates := 0, 0
@@ -647,6 +676,10 @@ func TestSubmitMagnetAcceptsObjectAndArrayResponses(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/api/torrents/checkcached" {
+					_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+					return
+				}
 				_, _ = fmt.Fprint(w, body)
 			}))
 			t.Cleanup(server.Close)

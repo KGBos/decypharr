@@ -567,20 +567,21 @@ func (tb *Torbox) executeSubmission(ctx context.Context, torrent *types.Torrent,
 		"magnet": torrent.Magnet.Link,
 	}
 
-	// Creates that may download uncached count against TorBox's hourly
-	// uncached quota; cached-only creates are checked first and skip this.
-	if torrent.DownloadUncached && tb.uncachedLimiter != nil {
-		if err := tb.uncachedLimiter.Wait(ctx); err != nil {
-			return nil, fmt.Errorf("TorBox uncached create paced: %w", err)
-		}
-	}
-
-	if !torrent.DownloadUncached {
-		if hash == "" {
+	// Resolve the cache state first, whatever the Arr allows. A cached hit
+	// submits through the cached class (add_only_if_cached) and never spends
+	// the hourly uncached-create quota; only a confirmed miss on an
+	// uncached-allowed request waits on that quota below. A negative cache
+	// entry is a confirmed miss that needs no wire call.
+	uncachedCreate := false
+	if hash == "" {
+		if !torrent.DownloadUncached {
 			return nil, fmt.Errorf("missing info hash for TorBox cache check")
 		}
-		// Negative cache check: local fast-reject if recently found uncached
-		if verdict, found := tb.getNegativeCache().Get(hash); found {
+		// Without a hash there is no cache state to resolve; an
+		// uncached-allowed create keeps its previous behaviour.
+		uncachedCreate = true
+	} else if verdict, found := tb.getNegativeCache().Get(hash); found {
+		if !torrent.DownloadUncached {
 			tb.logger.Debug().
 				Str("hash", hash).
 				Str("reason", verdict.Reason).
@@ -588,7 +589,8 @@ func (tb *Torbox) executeSubmission(ctx context.Context, torrent *types.Torrent,
 				Msg("TorBox negative cache hit; rejecting locally without wire call")
 			return nil, notCachedVerdict{}
 		}
-
+		uncachedCreate = true
+	} else {
 		var availability AvailableResponse
 		check, err := tb.doGetWithClient(ctx, tb.submissionClient(), "/api/torrents/checkcached", map[string]string{"hash": hash}, &availability)
 		if err != nil {
@@ -606,12 +608,24 @@ func (tb *Torbox) executeSubmission(ctx context.Context, torrent *types.Torrent,
 				}
 			}
 		}
-		if !cached {
+		switch {
+		case cached:
+			tb.getNegativeCache().Evict(hash)
+			formData["add_only_if_cached"] = "true"
+		case !torrent.DownloadUncached:
 			tb.getNegativeCache().Put(hash, "DOWNLOAD_NOT_CACHED", 0)
 			return nil, notCachedVerdict{}
+		default:
+			uncachedCreate = true
 		}
-		tb.getNegativeCache().Evict(hash)
-		formData["add_only_if_cached"] = "true"
+	}
+
+	// Only a create that will actually download uncached counts against
+	// TorBox's hourly uncached quota.
+	if uncachedCreate && tb.uncachedLimiter != nil {
+		if err := tb.uncachedLimiter.Wait(ctx); err != nil {
+			return nil, fmt.Errorf("TorBox uncached create paced: %w", err)
+		}
 	}
 
 	resp, err := tb.doPostFormWithClient(ctx, tb.submissionClient(), "/api/torrents/createtorrent", formData, &data)

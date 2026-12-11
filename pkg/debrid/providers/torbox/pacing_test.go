@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +30,11 @@ func TestUncachedCreatesArePacedCachedCreatesAreNot(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/torrents/checkcached":
 			hash := r.URL.Query().Get("hash")
-			_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+			if strings.HasPrefix(hash, "bb") {
+				_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+			} else {
+				_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			}
 		case "/api/torrents/createtorrent":
 			creates.Add(1)
 			hash := strings.TrimPrefix(r.FormValue("magnet"), "magnet:?xt=urn:btih:")
@@ -67,6 +72,99 @@ func TestUncachedCreatesArePacedCachedCreatesAreNot(t *testing.T) {
 	}
 	if creates.Load() != 4 {
 		t.Fatalf("creates=%d, want 1 uncached + 3 cached", creates.Load())
+	}
+}
+
+// Cache state decides the bucket, not the Arr flag: a cached hit on an
+// uncached-allowed request creates through the cached class and does not
+// spend the hourly uncached quota, a miss on such a request does, and a miss
+// on a cached-only request rejects without a create. A negative-cache entry
+// resolves as a miss without a wire check.
+func TestSubmitClassificationByCacheStateNotArrFlag(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+
+	var mu sync.Mutex
+	checks := map[string]int{}
+	creates := map[string]string{} // hash -> add_only_if_cached form value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/torrents/checkcached":
+			hash := r.URL.Query().Get("hash")
+			mu.Lock()
+			checks[hash]++
+			mu.Unlock()
+			if hash == "hit01" {
+				_, _ = fmt.Fprintf(w, `{"success":true,"data":{%q:{"hash":%q,"size":100}}}`, hash, hash)
+			} else {
+				_, _ = fmt.Fprint(w, `{"success":true,"data":{}}`)
+			}
+		case "/api/torrents/createtorrent":
+			hash := strings.TrimPrefix(r.FormValue("magnet"), "magnet:?xt=urn:btih:")
+			mu.Lock()
+			creates[hash] = r.FormValue("add_only_if_cached")
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"success":true,"data":{"torrent_id":41,"hash":%q}}`, hash)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	tb := testTorbox(server.URL)
+	tb.uncachedLimiter = rate.NewLimiter(rate.Limit(1.0/3600), 1) // a single token for the hour
+	torrent := func(hash string, uncached bool) *types.Torrent {
+		return &types.Torrent{InfoHash: hash, DownloadUncached: uncached, Magnet: &utils.Magnet{Link: "magnet:?xt=urn:btih:" + hash}}
+	}
+	call := func(hash string, uncached bool, timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_, err := tb.executeSubmission(ctx, torrent(hash, uncached), hash)
+		return err
+	}
+
+	// Cached hit, uncached allowed: cached class, quota token untouched.
+	if err := call("hit01", true, 5*time.Second); err != nil {
+		t.Fatalf("cached hit on uncached-allowed request: %v", err)
+	}
+	// Miss, uncached allowed: succeeds on the still-available token...
+	if err := call("miss01", true, 5*time.Second); err != nil {
+		t.Fatalf("cache miss on uncached-allowed request with token available: %v", err)
+	}
+	// ...so the next miss is paced and makes no create call.
+	if err := call("miss02", true, 100*time.Millisecond); err == nil || !strings.Contains(err.Error(), "uncached create paced") {
+		t.Fatalf("second cache miss error = %v, want uncached pacing", err)
+	}
+	// Miss, cached-only: rejected as not cached, no create.
+	if err := call("miss03", false, 5*time.Second); err == nil || err.Error() != "DOWNLOAD_NOT_CACHED" {
+		t.Fatalf("cache miss on cached-only request error = %v, want DOWNLOAD_NOT_CACHED", err)
+	}
+	// A negative-cache entry resolves as a miss with no wire check: with the
+	// quota already spent, an uncached-allowed request is paced instead.
+	tb.getNegativeCache().Put("neg01", "DOWNLOAD_NOT_CACHED", 0)
+	if err := call("neg01", true, 100*time.Millisecond); err == nil || !strings.Contains(err.Error(), "uncached create paced") {
+		t.Fatalf("negative-cached uncached-allowed request error = %v, want uncached pacing", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if got := creates["hit01"]; got != "true" {
+		t.Fatalf("cached hit create add_only_if_cached = %q, want true", got)
+	}
+	if got, ok := creates["miss01"]; !ok || got != "" {
+		t.Fatalf("uncached miss create add_only_if_cached = %q (present=%v), want absent", got, ok)
+	}
+	for _, hash := range []string{"miss02", "miss03", "neg01"} {
+		if _, created := creates[hash]; created {
+			t.Fatalf("%s created a torrent, want no create", hash)
+		}
+	}
+	if checks["neg01"] != 0 {
+		t.Fatalf("checkcached called %d times for negative-cached neg01, want 0", checks["neg01"])
+	}
+	if len(creates) != 2 {
+		t.Fatalf("creates = %v, want exactly hit01 and miss01", creates)
 	}
 }
 
