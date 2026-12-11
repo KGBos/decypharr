@@ -2,8 +2,9 @@ name: Release
 
 on:
   push:
-    branches:
-      - master
+    # master no longer releases. Liteflix releases come only from the
+    # kgbos/v<upstream version> branches (upstream tag + `ours:` patches);
+    # a push here used to publish v3.0.0-liteflix builds that lacked them.
     tags:
       - 'v*'
 
