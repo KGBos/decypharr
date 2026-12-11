@@ -256,6 +256,171 @@ func TestDeleteStalledPreservesSharedPlacement(t *testing.T) {
 	}
 }
 
+// Spotter's stale-queue fixture: a polling error leaves the queue entry
+// aged, zero-progress, and errored with a stale unfinished placement,
+// while TorBox has finished that same placement and the independent
+// refresh has persisted it as completed in the main library store.
+// Stall cleanup must not provider-delete a placement the library
+// already backs, even though the queue copy alone looks unfinished and
+// solely owned.
+func TestDeleteStalledPreservesMainStoreCompletedPlacement(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Season.mkv",
+		State:          storage.EntryStateError,
+		Status:         debridTypes.TorrentStatusError,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+
+	downloadedAt := time.Now().Add(-time.Hour)
+	library := &storage.Entry{
+		InfoHash:       entry.InfoHash,
+		Name:           entry.Name,
+		Status:         debridTypes.TorrentStatusDownloaded,
+		IsComplete:     true,
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusDownloaded, DownloadedAt: &downloadedAt},
+		},
+	}
+	if err := m.storage.AddOrUpdate(library); err != nil {
+		t.Fatalf("add library entry: %v", err)
+	}
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none for a placement completed in the library", got)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected stalled queue entry to be removed locally")
+	}
+	if _, err := m.storage.Get(entry.InfoHash); err != nil {
+		t.Fatalf("library entry was disturbed: %v", err)
+	}
+}
+
+// Same-hash variant: the library copy for the stalled entry's own hash
+// is completed under the same provider on a different provider ID (the
+// torrent was re-added at the provider). The queue placement is still
+// preserved: the same torrent already backs the library under that
+// provider.
+func TestDeleteStalledPreservesSameHashCompletedInLibrary(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Season.mkv",
+		State:          storage.EntryStateError,
+		Status:         debridTypes.TorrentStatusError,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+
+	downloadedAt := time.Now().Add(-time.Hour)
+	library := &storage.Entry{
+		InfoHash:       entry.InfoHash,
+		Name:           entry.Name,
+		Status:         debridTypes.TorrentStatusDownloaded,
+		IsComplete:     true,
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "9999", Status: debridTypes.TorrentStatusDownloaded, DownloadedAt: &downloadedAt},
+		},
+	}
+	if err := m.storage.AddOrUpdate(library); err != nil {
+		t.Fatalf("add library entry: %v", err)
+	}
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none when the same hash is completed in the library under torbox", got)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected stalled queue entry to be removed locally")
+	}
+}
+
+// A completed library entry under a different hash referencing the same
+// provider ID (a persisted split-season sibling) also preserves the
+// remote placement.
+func TestDeleteStalledPreservesMainStoreSharedPlacementOtherHash(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Season 1.mkv",
+		Status:         debridTypes.TorrentStatusQueued,
+		AddedOn:        time.Now().Add(-2 * time.Hour),
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+	queue, m := newStalledCleanupTest(t, provider, entry)
+
+	downloadedAt := time.Now().Add(-time.Hour)
+	library := &storage.Entry{
+		InfoHash:       "fedcba9876543210",
+		Name:           "Season 2.mkv",
+		Status:         debridTypes.TorrentStatusDownloaded,
+		IsComplete:     true,
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusDownloaded, DownloadedAt: &downloadedAt},
+		},
+	}
+	if err := m.storage.AddOrUpdate(library); err != nil {
+		t.Fatalf("add library entry: %v", err)
+	}
+
+	if err := queue.DeleteStalled(func(string) bool { return false }, m.deleteStalledPlacements); err != nil {
+		t.Fatalf("delete stalled: %v", err)
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none while a library entry references the placement", got)
+	}
+	if _, err := queue.GetTorrent(entry.InfoHash); err == nil {
+		t.Fatal("expected stalled queue entry to be removed locally")
+	}
+}
+
+// Ownership that cannot be proven preserves the remote placement and
+// fails the cleanup, so the entry stays queued instead of deleting a
+// placement that may back the library.
+func TestDeleteStalledPlacementsFailsClosedWithoutStorage(t *testing.T) {
+	provider := &stalledDeleteProvider{}
+	m := &Manager{storage: nil, clients: xsync.NewMap[string, debrid.Client]()}
+	m.clients.Store("torbox", provider)
+	entry := &storage.Entry{
+		InfoHash:       "0123456789abcdef",
+		Name:           "Example.mkv",
+		Status:         debridTypes.TorrentStatusQueued,
+		ActiveProvider: "torbox",
+		Providers: map[string]*storage.ProviderEntry{
+			"torbox": {Provider: "torbox", ID: "1701", Status: debridTypes.TorrentStatusQueued},
+		},
+	}
+
+	if err := m.deleteStalledPlacements(entry); err == nil {
+		t.Fatal("deleteStalledPlacements() error = nil, want fail-closed ownership error")
+	}
+	if got := provider.deletedIDs(); len(got) != 0 {
+		t.Fatalf("provider deletions = %v, want none when ownership cannot be proven", got)
+	}
+}
+
 // A placement TorBox has already removed (expired, or deleted by an
 // earlier sweep) counts as cleaned up, so the stalled entry is removed in
 // the same sweep instead of being retained forever.
