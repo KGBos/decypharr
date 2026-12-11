@@ -172,7 +172,9 @@ func TestSubmitClassificationByCacheStateNotArrFlag(t *testing.T) {
 // though the pre-check just reported a hit (availability changed between
 // the two calls), an uncached-allowed submission retries once through the
 // uncached quota without the cached-only flag. A cached-only submission
-// gets no retry.
+// gets no retry. TorBox documents this result as a non-2xx (404) error
+// envelope, so the 404 variants prove the non-2xx form decoder feeds the
+// same gating as the HTTP 200 envelope.
 func TestCachedCreateRaceFallsBackToUncachedWhenAllowed(t *testing.T) {
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
@@ -182,9 +184,12 @@ func TestCachedCreateRaceFallsBackToUncachedWhenAllowed(t *testing.T) {
 		downloadUncached bool
 		wantCreates      int
 		wantErr          string
+		cachedStatus     int
 	}{
 		{name: "uncached allowed retries once without the cached flag", downloadUncached: true, wantCreates: 2},
+		{name: "uncached allowed retries once on documented 404 envelope", downloadUncached: true, wantCreates: 2, cachedStatus: http.StatusNotFound},
 		{name: "cached only does not retry", downloadUncached: false, wantCreates: 1, wantErr: "DOWNLOAD_NOT_CACHED"},
+		{name: "cached only does not retry on documented 404 envelope", downloadUncached: false, wantCreates: 1, wantErr: "DOWNLOAD_NOT_CACHED", cachedStatus: http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -204,6 +209,9 @@ func TestCachedCreateRaceFallsBackToUncachedWhenAllowed(t *testing.T) {
 					forms = append(forms, r.FormValue("add_only_if_cached"))
 					mu.Unlock()
 					if r.FormValue("add_only_if_cached") == "true" {
+						if tc.cachedStatus != 0 {
+							w.WriteHeader(tc.cachedStatus)
+						}
 						_, _ = fmt.Fprint(w, `{"success":false,"error":"DOWNLOAD_NOT_CACHED","data":null}`)
 						return
 					}
