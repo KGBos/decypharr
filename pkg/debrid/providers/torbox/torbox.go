@@ -1083,6 +1083,60 @@ func (tb *Torbox) GetDownloadLink(ctx context.Context, id string, file *types.Fi
 	return tb.accountsManager.GetDownloadLink(ctx, id, file, tb.fetchDownloadLink)
 }
 
+// knownMissingDownload reports whether existing presence knowledge already
+// proves TorBox no longer holds id: a fresh confirmed loss, or a fresh
+// listing load carrying an explicit download_present=false for it. Absent
+// or stale knowledge is not proof and reports false.
+func (tb *Torbox) knownMissingDownload(id string) bool {
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	if at, ok := tb.downloadMissing[id]; ok && time.Since(at) < downloadMissingTTL {
+		return true
+	}
+	if tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL {
+		return false
+	}
+	present, ok := tb.downloadPresent[id]
+	return ok && !present
+}
+
+// knownPresentDownload reports whether a fresh listing load explicitly
+// carries id as present. Together with knownMissingDownload it bounds the
+// direct confirmation below to torrents with no fresh cached verdict, so a
+// cold resolution on a healthy torrent adds no presence call at all.
+func (tb *Torbox) knownPresentDownload(id string) bool {
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	if tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL {
+		return false
+	}
+	return tb.downloadPresent[id]
+}
+
+func (tb *Torbox) hasPresentCache() bool {
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	return tb.downloadPresent != nil
+}
+
+// recordDownloadPresence remembers one direct presence confirmation so the
+// other files of a missing torrent short-circuit without another lookup.
+func (tb *Torbox) recordDownloadPresence(id string, present bool) {
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	if present {
+		if tb.downloadPresent != nil {
+			tb.downloadPresent[id] = true
+		}
+		delete(tb.downloadMissing, id)
+		return
+	}
+	if tb.downloadMissing == nil {
+		tb.downloadMissing = make(map[string]time.Time)
+	}
+	tb.downloadMissing[id] = time.Now()
+}
+
 // GetDownloadLinkForPlayback resolves the CDN URL only when a consumer will
 // read the file. Repair probes continue to use the network-free GetDownloadLink.
 func (tb *Torbox) GetDownloadLinkForPlayback(ctx context.Context, id string, file *types.File) (types.DownloadLink, error) {
@@ -1096,6 +1150,28 @@ func (tb *Torbox) GetDownloadLinkForPlayback(ctx context.Context, id string, fil
 	account, err := tb.accountsManager.GetAccount(dl.Token)
 	if err != nil {
 		return types.DownloadLink{}, err
+	}
+	// A torrent TorBox no longer holds (reported missing / expired) must
+	// not spend a requestdl resolution: the repair probe's presence
+	// knowledge short-circuits playback exactly as it short-circuits
+	// repair. When a listing is loaded but carries no fresh verdict for
+	// this torrent, one direct confirmation fills the gap. With no loaded
+	// listing there is no confirmation call at all, and any lookup error
+	// fails open to the resolution below, so a probe failure can never
+	// block a healthy torrent's playback; the per-torrent 5xx backoff
+	// still bounds genuine requestdl failures.
+	if tb.knownMissingDownload(id) {
+		_ = tb.DeleteLink(dl)
+		return types.DownloadLink{}, customerror.HosterUnavailableError
+	}
+	if tb.hasPresentCache() && !tb.knownPresentDownload(id) {
+		if present, confirmErr := tb.confirmDownloadPresent(ctx, id); confirmErr == nil {
+			tb.recordDownloadPresence(id, present)
+			if !present {
+				_ = tb.DeleteLink(dl)
+				return types.DownloadLink{}, customerror.HosterUnavailableError
+			}
+		}
 	}
 	resolved, err := tb.resolveDownloadLink(ctx, account, id, file)
 	if err != nil {
