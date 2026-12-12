@@ -450,7 +450,6 @@ func TestReloadPreservesPlaybackConfirmationRecordedDuringLoad(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	defer unblock()
 
 	var requestdlCount atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -470,8 +469,16 @@ func TestReloadPreservesPlaybackConfirmationRecordedDuringLoad(t *testing.T) {
 				case entered <- struct{}{}:
 				default:
 				}
+				// Flush headers before pausing so the request throttle
+				// releases the wire for the other request.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":true,"data":[{"id":2,`))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
 				<-release
-				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 2, "download_present": true}}})
+				_, _ = w.Write([]byte(`"download_present":true}]}`))
 			default:
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{}})
 			}
@@ -483,6 +490,7 @@ func TestReloadPreservesPlaybackConfirmationRecordedDuringLoad(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	defer unblock() // release before Close (LIFO) so a failure path cannot wedge the server
 	tb := playbackTorbox(t, server.URL, time.Hour)
 
 	// Stale cache, so the repair check reloads, but with no fresh verdict
@@ -550,7 +558,6 @@ func TestReloadPreservesDirectLossRecordedDuringLoad(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	defer unblock()
 
 	var requestdlCount atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -570,8 +577,16 @@ func TestReloadPreservesDirectLossRecordedDuringLoad(t *testing.T) {
 				case entered <- struct{}{}:
 				default:
 				}
+				// Flush headers before pausing so the request throttle
+				// releases the wire for the other request.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":true,"data":[{"id":2,`))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
 				<-release
-				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 2, "download_present": true}}})
+				_, _ = w.Write([]byte(`"download_present":true}]}`))
 			default:
 				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{}})
 			}
@@ -583,6 +598,7 @@ func TestReloadPreservesDirectLossRecordedDuringLoad(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	defer unblock() // release before Close (LIFO) so a failure path cannot wedge the server
 	tb := playbackTorbox(t, server.URL, time.Hour)
 
 	// Stale cache, so the repair check reloads, but with no fresh verdict
@@ -633,6 +649,104 @@ func TestReloadPreservesDirectLossRecordedDuringLoad(t *testing.T) {
 	}
 	if dl.Filename != "movie2" {
 		t.Fatalf("second playback after reload: Filename=%q, want movie2", dl.Filename)
+	}
+	if got := requestdlCount.Load(); got != 0 {
+		t.Fatalf("requestdl calls=%d, want 0", got)
+	}
+}
+
+// Spotter round-5 sequence: playback begins a direct lookup, a repair
+// listing then installs an older present result, and playback's response
+// confirms the torrent gone. Recording that loss must invalidate the older
+// cached positive under the same lock, or the next CheckFile reads the
+// cached positive first and reports the torrent healthy.
+func TestDirectLossInvalidatesOlderCachedPositiveForRepair(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var requestdlCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/torrents/mylist":
+			q := r.URL.Query()
+			if q.Get("id") != "" {
+				// Direct lookup stalls after headers until released,
+				// then confirms torrent 1 is gone.
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":true,"data":{"id":1,`))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				<-release
+				_, _ = w.Write([]byte(`"download_present":false}}`))
+				return
+			}
+			if q.Get("offset") == "2" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 1, "download_present": true}, {"id": 2, "download_present": true}}})
+		case requestdlPath:
+			requestdlCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": "https://cdn.example.test/movie"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer unblock()
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+
+	// Stale cache: playback has no fresh verdict and confirms directly,
+	// while the repair check below reloads the listing.
+	tb.downloadPresentMu.Lock()
+	tb.downloadPresent = map[string]bool{"9": true}
+	tb.downloadPresentLoadedAt = time.Now().Add(-downloadPresentTTL - time.Minute)
+	tb.downloadPresentMu.Unlock()
+
+	type playResult struct {
+		dl  types.DownloadLink
+		err error
+	}
+	playDone := make(chan playResult, 1)
+	go func() {
+		dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"})
+		playDone <- playResult{dl, err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("playback direct lookup never reached the server")
+	}
+
+	// Repair listing installs the older present result while the direct
+	// lookup is still in flight.
+	if err := tb.CheckFile(context.Background(), "", "torbox://1/0"); err != nil {
+		t.Fatalf("repair check during lookup: %v", err)
+	}
+
+	unblock()
+	var result playResult
+	select {
+	case result = <-playDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("playback never finished after the lookup was released")
+	}
+	if !errors.Is(result.err, customerror.HosterUnavailableError) {
+		t.Fatalf("playback: dl=%q err=%v, want HosterUnavailableError", result.dl.DownloadLink, result.err)
+	}
+
+	// The loss is the newest observation: the next repair check must not
+	// report the torrent healthy from the older cached positive.
+	if err := tb.CheckFile(context.Background(), "", "torbox://1/0"); !errors.Is(err, customerror.HosterUnavailableError) {
+		t.Fatalf("CheckFile after direct loss: err=%v, want HosterUnavailableError", err)
 	}
 	if got := requestdlCount.Load(); got != 0 {
 		t.Fatalf("requestdl calls=%d, want 0", got)

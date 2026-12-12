@@ -1226,6 +1226,20 @@ func (tb *Torbox) recordPresentLocked(id string) {
 	delete(tb.downloadMissing, id)
 }
 
+// recordLossLocked remembers a direct loss confirmation and invalidates
+// any older cached positive for the same torrent, under the same lock.
+// Without the invalidation a listing installed while the direct lookup was
+// in flight would leave a stale positive that CheckFile (which reads the
+// cached positive before the loss record) would report as healthy. The
+// caller holds downloadPresentMu.
+func (tb *Torbox) recordLossLocked(id string) {
+	delete(tb.downloadPresent, id)
+	if tb.downloadMissing == nil {
+		tb.downloadMissing = make(map[string]time.Time)
+	}
+	tb.downloadMissing[id] = time.Now()
+}
+
 // recordDownloadPresence remembers one direct presence confirmation so the
 // other files of a missing torrent short-circuit without another lookup.
 func (tb *Torbox) recordDownloadPresence(id string, present bool) {
@@ -1235,10 +1249,7 @@ func (tb *Torbox) recordDownloadPresence(id string, present bool) {
 		tb.recordPresentLocked(id)
 		return
 	}
-	if tb.downloadMissing == nil {
-		tb.downloadMissing = make(map[string]time.Time)
-	}
-	tb.downloadMissing[id] = time.Now()
+	tb.recordLossLocked(id)
 }
 
 // GetDownloadLinkForPlayback resolves the CDN URL only when a consumer will
@@ -1556,10 +1567,7 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		tb.recordPresentLocked(torrentID)
 		return nil
 	}
-	if tb.downloadMissing == nil {
-		tb.downloadMissing = make(map[string]time.Time)
-	}
-	tb.downloadMissing[torrentID] = time.Now()
+	tb.recordLossLocked(torrentID)
 	return customerror.HosterUnavailableError
 }
 
