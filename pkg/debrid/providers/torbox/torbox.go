@@ -84,12 +84,18 @@ type Torbox struct {
 	Profile               *types.Profile
 	config                config.Debrid
 	// downloadPresent is the repair probe's view of the account listing,
-	// keyed by TorBox torrent ID. downloadPresentMu guards every field below.
-	downloadPresentMu       sync.Mutex
-	downloadPresent         map[string]bool
-	downloadPresentLoadedAt time.Time
-	downloadPresentFailedAt time.Time
-	downloadPresentErr      error
+	// keyed by TorBox torrent ID. downloadPresentMu guards every field below
+	// and is only ever held for in-memory state access, never across HTTP
+	// I/O: playback reads the cache under it and must not stall behind a
+	// repair probe's listing load or presence confirmation.
+	// downloadPresentRefreshMu serializes listing reloads; playback never
+	// takes it.
+	downloadPresentMu        sync.Mutex
+	downloadPresentRefreshMu sync.Mutex
+	downloadPresent          map[string]bool
+	downloadPresentLoadedAt  time.Time
+	downloadPresentFailedAt  time.Time
+	downloadPresentErr       error
 	// downloadMissing records when a direct lookup confirmed a torrent gone,
 	// so the other files of that torrent do not repeat the lookup.
 	downloadMissing map[string]time.Time
@@ -894,15 +900,30 @@ func (tb *Torbox) loadDownloadPresent(ctx context.Context) (map[string]bool, err
 	return present, nil
 }
 
-// refreshDownloadPresent reloads the listing unless a reload failed less than
-// downloadPresentRetryWait ago, in which case it returns that failure. A
-// failed reload keeps the previous view. The caller must hold
-// downloadPresentMu.
+// refreshDownloadPresent reloads the listing unless the cached view is
+// still fresh or a reload failed less than downloadPresentRetryWait ago, in
+// which case it returns that failure. A failed reload keeps the previous
+// view. Reloads are serialized on downloadPresentRefreshMu (which playback
+// never takes) and downloadPresentMu is held only to inspect and install
+// state, never across the HTTP load, so an in-progress repair listing
+// cannot stall unrelated playback.
 func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
-	if tb.downloadPresentErr != nil && time.Since(tb.downloadPresentFailedAt) < downloadPresentRetryWait {
-		return tb.downloadPresentErr
+	tb.downloadPresentRefreshMu.Lock()
+	defer tb.downloadPresentRefreshMu.Unlock()
+	tb.downloadPresentMu.Lock()
+	if tb.downloadPresent != nil && time.Since(tb.downloadPresentLoadedAt) < downloadPresentTTL {
+		tb.downloadPresentMu.Unlock()
+		return nil
 	}
+	if tb.downloadPresentErr != nil && time.Since(tb.downloadPresentFailedAt) < downloadPresentRetryWait {
+		err := tb.downloadPresentErr
+		tb.downloadPresentMu.Unlock()
+		return err
+	}
+	tb.downloadPresentMu.Unlock()
 	present, err := tb.loadDownloadPresent(ctx)
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
 			// Hold off further reloads only for provider failures; a
@@ -1197,16 +1218,20 @@ func (tb *Torbox) GetDownloadLinkForPlayback(ctx context.Context, id string, fil
 	// fails open to the resolution below, so a probe failure can never
 	// block a healthy torrent's playback; the per-torrent 5xx backoff
 	// still bounds genuine requestdl failures.
+	// Both unavailable returns keep dl.Filename (and nothing else): the
+	// link service repairs the torrent on HosterUnavailableError and
+	// retries with dl.Filename, so dropping it would fail the original
+	// read as file_not_found even after a successful repair.
 	if tb.knownMissingDownload(id) {
 		_ = tb.DeleteLink(dl)
-		return types.DownloadLink{}, customerror.HosterUnavailableError
+		return types.DownloadLink{Filename: dl.Filename}, customerror.HosterUnavailableError
 	}
 	if tb.hasPresentCache() && !tb.knownPresentDownload(id) {
 		if present, confirmErr := tb.confirmDownloadPresentOnce(ctx, id); confirmErr == nil {
 			tb.recordDownloadPresence(id, present)
 			if !present {
 				_ = tb.DeleteLink(dl)
-				return types.DownloadLink{}, customerror.HosterUnavailableError
+				return types.DownloadLink{Filename: dl.Filename}, customerror.HosterUnavailableError
 			}
 		}
 	}
@@ -1447,27 +1472,41 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		}
 	}
 
+	// Hold downloadPresentMu only for in-memory state access. The listing
+	// reload and the direct confirmation below do HTTP I/O and must run
+	// without it, or playback reading the same cache would stall behind
+	// this probe (refreshDownloadPresent serializes reloads itself).
 	tb.downloadPresentMu.Lock()
-	defer tb.downloadPresentMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL {
+	cacheStale := tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL
+	tb.downloadPresentMu.Unlock()
+	if cacheStale {
 		if err := tb.refreshDownloadPresent(ctx); err != nil {
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tb.downloadPresentMu.Lock()
 	if tb.downloadPresent[torrentID] {
+		tb.downloadPresentMu.Unlock()
 		return nil
 	}
 	if at, ok := tb.downloadMissing[torrentID]; ok && time.Since(at) < downloadMissingTTL {
+		tb.downloadPresentMu.Unlock()
 		return customerror.HosterUnavailableError
 	}
+	tb.downloadPresentMu.Unlock()
 	present, err := tb.confirmDownloadPresent(ctx, torrentID)
 	if err != nil {
 		return err
 	}
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
 	if present {
+		if tb.downloadPresent == nil {
+			tb.downloadPresent = make(map[string]bool)
+		}
 		tb.downloadPresent[torrentID] = true
 		delete(tb.downloadMissing, torrentID)
 		return nil

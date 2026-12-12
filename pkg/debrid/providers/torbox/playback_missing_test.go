@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"sync"
@@ -292,6 +294,150 @@ func TestPlaybackPresenceConfirmIsSingleAttemptOn502(t *testing.T) {
 	}
 	if got := srv.requestdl.Load(); got != 1 {
 		t.Fatalf("requestdl calls=%d, want 1 (fail-open resolution)", got)
+	}
+}
+
+// The unavailable result must carry the requested filename: the link
+// service repairs the torrent and retries with dl.Filename (service.go
+// handleBadLink), so an empty filename fails the original read with
+// file_not_found even after a successful repair.
+func TestPlaybackUnavailablePreservesFilename(t *testing.T) {
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+
+	t.Run("remembered confirmed loss", func(t *testing.T) {
+		srv := &presenceServer{present: map[int]bool{1: false}}
+		tb := newPresenceTorbox(t, srv)
+		tb.downloadPresentMu.Lock()
+		tb.downloadMissing = map[string]time.Time{"1": time.Now()}
+		tb.downloadPresentMu.Unlock()
+
+		dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+		if !errors.Is(err, customerror.HosterUnavailableError) {
+			t.Fatalf("err=%v, want HosterUnavailableError", err)
+		}
+		if !dl.Empty() {
+			t.Fatalf("unavailable result unexpectedly carries a URL: %q", dl.DownloadLink)
+		}
+		if dl.Filename != file.Name {
+			t.Fatalf("Filename=%q, want %q (repair retry keys off it)", dl.Filename, file.Name)
+		}
+	})
+
+	t.Run("confirmed on lookup", func(t *testing.T) {
+		srv := &presenceServer{present: map[int]bool{1: false}}
+		tb := newPresenceTorbox(t, srv)
+		seedLoadedCache(tb, map[string]bool{})
+
+		dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+		if !errors.Is(err, customerror.HosterUnavailableError) {
+			t.Fatalf("err=%v, want HosterUnavailableError", err)
+		}
+		if dl.Filename != file.Name {
+			t.Fatalf("Filename=%q, want %q (repair retry keys off it)", dl.Filename, file.Name)
+		}
+	})
+}
+
+// Playback must not stall behind a repair probe's in-progress listing load:
+// the presence mutex guards cache state only, never HTTP I/O, so an
+// unrelated healthy torrent resolves within its deadline while CheckFile
+// is still waiting on a slow listing page.
+func TestPlaybackDoesNotStallBehindSlowRepairListing(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	released := false
+	unblock := func() {
+		if !released {
+			released = true
+			close(release)
+		}
+	}
+	defer unblock()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/torrents/mylist":
+			q := r.URL.Query()
+			if q.Get("id") != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": 1, "download_present": true}})
+				return
+			}
+			if q.Get("offset") == "0" || q.Get("offset") == "" {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				// Headers (and the first bytes) go out, then the body
+				// stalls: the repair load is mid-read, past the request
+				// throttle's wire admission, exactly the in-progress
+				// repair state Spotter reproduced.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"success":true,"data":[{"id":1,"download_present":true},`))
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				<-release
+				_, _ = w.Write([]byte(`{"id":2,"download_present":true}]}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{}})
+		case requestdlPath:
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": "https://cdn.example.test/movie"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+
+	checkDone := make(chan error, 1)
+	go func() {
+		checkDone <- tb.CheckFile(context.Background(), "", "torbox://1/0")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("repair listing load never reached the server")
+	}
+
+	// Playback for an unrelated healthy torrent, deadline 700 ms, while the
+	// repair listing page is still in flight.
+	type playResult struct {
+		dl  types.DownloadLink
+		err error
+	}
+	playDone := make(chan playResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		defer cancel()
+		dl, err := tb.GetDownloadLinkForPlayback(ctx, "2", &types.File{Id: "3", Link: "torbox://2/3", Name: "movie2"})
+		playDone <- playResult{dl, err}
+	}()
+
+	var result playResult
+	stalled := false
+	select {
+	case result = <-playDone:
+	case <-time.After(700 * time.Millisecond):
+		stalled = true
+		_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 1)
+	}
+
+	unblock()
+	select {
+	case <-checkDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("repair CheckFile never finished after the listing was released")
+	}
+	if stalled {
+		t.Fatal("playback stalled behind the in-progress repair listing past its 700 ms deadline")
+	}
+	if result.err != nil {
+		t.Fatalf("playback during slow repair listing: %v", result.err)
+	}
+	if result.dl.DownloadLink != "https://cdn.example.test/movie" {
+		t.Fatalf("link=%q", result.dl.DownloadLink)
 	}
 }
 
