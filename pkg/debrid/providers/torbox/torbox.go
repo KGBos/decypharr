@@ -116,6 +116,15 @@ type presenceRecord struct {
 	DownloadPresent *bool `json:"download_present"`
 }
 
+// listingPresenceResponse is one account-listing page reduced to the fields
+// the presence cache keeps. Decoding the flag through presenceRecord keeps
+// omitted/null distinct from an explicit false.
+type listingPresenceResponse struct {
+	Success bool              `json:"success"`
+	Error   any               `json:"error"`
+	Data    *[]presenceRecord `json:"data"`
+}
+
 // decodePresence reads a /torrents/mylist?id= response. TorBox sometimes
 // returns data as a one-element array instead of an object.
 func decodePresence(body []byte) (success bool, providerError any, record *presenceRecord, err error) {
@@ -848,14 +857,16 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 }
 
 // loadDownloadPresent pages through the account listing, bypassing TorBox's
-// ten-minute listing cache, and returns each torrent's download_present flag.
-// It returns nothing on error, so a failed reload never replaces the last
-// good view with a partial one.
+// ten-minute listing cache, and returns each torrent's explicit
+// download_present flag. A torrent whose flag is omitted or null carries no
+// verdict and is left out of the map, so no consumer can mistake unknown for
+// missing. It returns nothing on error, so a failed reload never replaces
+// the last good view with a partial one.
 func (tb *Torbox) loadDownloadPresent(ctx context.Context) (map[string]bool, error) {
 	present := make(map[string]bool)
 	offset := 0
 	for {
-		var res TorrentsListResponse
+		var res listingPresenceResponse
 		resp, err := tb.doGetWithClient(ctx, tb.client, "/api/torrents/mylist", map[string]string{
 			"bypass_cache": "true",
 			"offset":       strconv.Itoa(offset),
@@ -872,8 +883,10 @@ func (tb *Torbox) loadDownloadPresent(ctx context.Context) (map[string]bool, err
 		if len(*res.Data) == 0 {
 			break
 		}
-		for _, t := range *res.Data {
-			present[strconv.Itoa(t.Id)] = t.DownloadPresent
+		for _, rec := range *res.Data {
+			if rec.Id != nil && rec.DownloadPresent != nil {
+				present[strconv.Itoa(*rec.Id)] = *rec.DownloadPresent
+			}
 		}
 		offset += len(*res.Data)
 	}
@@ -909,14 +922,30 @@ func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
 // whether it still holds torrentID. Only a 404 ITEM_NOT_FOUND, or a record
 // for that same ID with an explicit download_present=false, counts as gone.
 // Anything else is an error, so the probe defers instead of reporting the
-// file broken.
+// file broken. The repair probe uses this retrying form.
 func (tb *Torbox) confirmDownloadPresent(ctx context.Context, torrentID string) (bool, error) {
+	return tb.confirmDownloadPresentAttempt(ctx, torrentID, false)
+}
+
+// confirmDownloadPresentOnce is the playback form: exactly one HTTP attempt.
+// A 502 from TorBox must fail open to normal link resolution at once, not
+// spend the retrying client's attempts first.
+func (tb *Torbox) confirmDownloadPresentOnce(ctx context.Context, torrentID string) (bool, error) {
+	return tb.confirmDownloadPresentAttempt(ctx, torrentID, true)
+}
+
+func (tb *Torbox) confirmDownloadPresentAttempt(ctx context.Context, torrentID string, singleAttempt bool) (bool, error) {
 	query := url.Values{"id": {torrentID}, "bypass_cache": {"true"}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tb.Host+"/api/torrents/mylist?"+query.Encode(), nil)
 	if err != nil {
 		return false, err
 	}
-	resp, err := tb.client.Do(req)
+	var resp *http.Response
+	if singleAttempt {
+		resp, err = tb.client.DoOnce(req)
+	} else {
+		resp, err = tb.client.Do(req)
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1085,15 +1114,23 @@ func (tb *Torbox) GetDownloadLink(ctx context.Context, id string, file *types.Fi
 
 // knownMissingDownload reports whether existing presence knowledge already
 // proves TorBox no longer holds id: a fresh confirmed loss, or a fresh
-// listing load carrying an explicit download_present=false for it. Absent
+// listing load carrying an explicit download_present=false for it. The
+// newest verdict decides: a fresh listing loaded after a loss was confirmed
+// and explicitly carrying id as present supersedes that older loss. Absent
 // or stale knowledge is not proof and reports false.
 func (tb *Torbox) knownMissingDownload(id string) bool {
 	tb.downloadPresentMu.Lock()
 	defer tb.downloadPresentMu.Unlock()
+	listingFresh := tb.downloadPresent != nil && time.Since(tb.downloadPresentLoadedAt) < downloadPresentTTL
 	if at, ok := tb.downloadMissing[id]; ok && time.Since(at) < downloadMissingTTL {
+		if listingFresh && !tb.downloadPresentLoadedAt.Before(at) {
+			if present, ok := tb.downloadPresent[id]; ok && present {
+				return false
+			}
+		}
 		return true
 	}
-	if tb.downloadPresent == nil || time.Since(tb.downloadPresentLoadedAt) >= downloadPresentTTL {
+	if !listingFresh {
 		return false
 	}
 	present, ok := tb.downloadPresent[id]
@@ -1165,7 +1202,7 @@ func (tb *Torbox) GetDownloadLinkForPlayback(ctx context.Context, id string, fil
 		return types.DownloadLink{}, customerror.HosterUnavailableError
 	}
 	if tb.hasPresentCache() && !tb.knownPresentDownload(id) {
-		if present, confirmErr := tb.confirmDownloadPresent(ctx, id); confirmErr == nil {
+		if present, confirmErr := tb.confirmDownloadPresentOnce(ctx, id); confirmErr == nil {
 			tb.recordDownloadPresence(id, present)
 			if !present {
 				_ = tb.DeleteLink(dl)

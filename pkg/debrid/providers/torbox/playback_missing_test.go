@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ type presenceServer struct {
 	mu            sync.Mutex
 	present       map[int]bool
 	lookupStatus  int
+	listingBody   string
 	requestdl     atomic.Int64
 	lookups       atomic.Int64
 	requestdlCode int
@@ -50,9 +52,27 @@ func (s *presenceServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": id, "download_present": present}})
 			return
 		}
+		if s.listingBody != "" {
+			// The listing load pages until an empty page; serve the
+			// fixture body on the first page only.
+			if q.Get("offset") != "" && q.Get("offset") != "0" {
+				_, _ = w.Write([]byte(`{"success":true,"data":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"success":true,"data":` + s.listingBody + `}`))
+			return
+		}
+		ids := make([]int, 0, len(s.present))
+		for id := range s.present {
+			ids = append(ids, id)
+		}
+		sort.Ints(ids)
+		offset, _ := strconv.Atoi(q.Get("offset"))
 		data := []map[string]any{}
-		for id, present := range s.present {
-			data = append(data, map[string]any{"id": id, "download_present": present})
+		if offset < len(ids) {
+			for _, id := range ids[offset:] {
+				data = append(data, map[string]any{"id": id, "download_present": s.present[id]})
+			}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": data})
 	case requestdlPath:
@@ -155,6 +175,120 @@ func TestPlaybackFailsOpenWhenPresenceLookupErrors(t *testing.T) {
 	}
 	if dl.DownloadLink != "https://cdn.example.test/movie" {
 		t.Fatalf("link=%q", dl.DownloadLink)
+	}
+	if got := srv.requestdl.Load(); got != 1 {
+		t.Fatalf("requestdl calls=%d, want 1 (fail-open resolution)", got)
+	}
+}
+
+// loadListingIntoCache runs the real listing load against the fake server
+// and installs the result as a listing loaded at loadedAt.
+func loadListingIntoCache(t *testing.T, tb *Torbox, loadedAt time.Time) {
+	t.Helper()
+	present, err := tb.loadDownloadPresent(context.Background())
+	if err != nil {
+		t.Fatalf("load listing: %v", err)
+	}
+	tb.downloadPresentMu.Lock()
+	defer tb.downloadPresentMu.Unlock()
+	tb.downloadPresent = present
+	tb.downloadPresentLoadedAt = loadedAt
+}
+
+// An omitted or null download_present flag in the listing is unknown, not
+// missing: playback must send the torrent through direct confirmation and
+// fail open, never block a healthy torrent on an absent flag.
+func TestPlaybackFailsOpenWhenListingFlagUnknown(t *testing.T) {
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+	for name, listingBody := range map[string]string{
+		"flag omitted": `[{"id":1}]`,
+		"flag null":    `[{"id":1,"download_present":null}]`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := &presenceServer{present: map[int]bool{1: true}, listingBody: listingBody}
+			tb := newPresenceTorbox(t, srv)
+			loadListingIntoCache(t, tb, time.Now())
+
+			dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+			if err != nil {
+				t.Fatalf("unknown listing flag blocked playback: %v", err)
+			}
+			if dl.DownloadLink != "https://cdn.example.test/movie" {
+				t.Fatalf("link=%q", dl.DownloadLink)
+			}
+			if got := srv.lookups.Load(); got != 1 {
+				t.Fatalf("presence lookups=%d, want 1 (direct confirmation)", got)
+			}
+			if got := srv.requestdl.Load(); got != 1 {
+				t.Fatalf("requestdl calls=%d, want 1", got)
+			}
+		})
+	}
+}
+
+// The newest presence verdict decides: a positive listing loaded after a
+// confirmed loss clears the older missing record, and a confirmed loss
+// recorded after a positive listing still blocks.
+func TestPlaybackNewestPresenceVerdictDecides(t *testing.T) {
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+	now := time.Now()
+
+	t.Run("newer positive listing beats older missing record", func(t *testing.T) {
+		srv := &presenceServer{present: map[int]bool{1: true}}
+		tb := newPresenceTorbox(t, srv)
+		loadListingIntoCache(t, tb, now)
+		tb.downloadPresentMu.Lock()
+		tb.downloadMissing = map[string]time.Time{"1": now.Add(-time.Minute)}
+		tb.downloadPresentMu.Unlock()
+
+		dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+		if err != nil {
+			t.Fatalf("newer positive listing lost to older missing record: %v", err)
+		}
+		if dl.DownloadLink != "https://cdn.example.test/movie" {
+			t.Fatalf("link=%q", dl.DownloadLink)
+		}
+		if got := srv.requestdl.Load(); got != 1 {
+			t.Fatalf("requestdl calls=%d, want 1", got)
+		}
+	})
+
+	t.Run("newer missing record beats older positive listing", func(t *testing.T) {
+		srv := &presenceServer{present: map[int]bool{1: true}}
+		tb := newPresenceTorbox(t, srv)
+		loadListingIntoCache(t, tb, now.Add(-time.Minute))
+		tb.downloadPresentMu.Lock()
+		tb.downloadMissing = map[string]time.Time{"1": now}
+		tb.downloadPresentMu.Unlock()
+
+		dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+		if !errors.Is(err, customerror.HosterUnavailableError) || !dl.Empty() {
+			t.Fatalf("link=%q err=%v, want HosterUnavailableError", dl.DownloadLink, err)
+		}
+		if got := srv.requestdl.Load(); got != 0 {
+			t.Fatalf("requestdl calls=%d, want 0", got)
+		}
+	})
+}
+
+// Playback confirmation is a single HTTP attempt: a 502 must not turn into
+// retrying requests before playback fails open to normal resolution. The
+// repair probe keeps its retrying confirmation.
+func TestPlaybackPresenceConfirmIsSingleAttemptOn502(t *testing.T) {
+	srv := &presenceServer{present: map[int]bool{1: true}, lookupStatus: http.StatusBadGateway}
+	tb := newPresenceTorbox(t, srv)
+	seedLoadedCache(tb, map[string]bool{})
+	file := &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"}
+
+	dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", file)
+	if err != nil {
+		t.Fatalf("502 confirm blocked playback instead of failing open: %v", err)
+	}
+	if dl.DownloadLink != "https://cdn.example.test/movie" {
+		t.Fatalf("link=%q", dl.DownloadLink)
+	}
+	if got := srv.lookups.Load(); got != 1 {
+		t.Fatalf("presence lookups=%d, want exactly 1 attempt total", got)
 	}
 	if got := srv.requestdl.Load(); got != 1 {
 		t.Fatalf("requestdl calls=%d, want 1 (fail-open resolution)", got)
