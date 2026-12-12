@@ -99,6 +99,10 @@ type Torbox struct {
 	// downloadMissing records when a direct lookup confirmed a torrent gone,
 	// so the other files of that torrent do not repeat the lookup.
 	downloadMissing map[string]time.Time
+	// downloadPresentConfirmed records when a direct lookup last confirmed
+	// a torrent present, so a listing reload finishing afterwards does not
+	// overwrite that newer verdict with its staler snapshot.
+	downloadPresentConfirmed map[string]time.Time
 }
 
 const (
@@ -921,6 +925,7 @@ func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
 		return err
 	}
 	tb.downloadPresentMu.Unlock()
+	loadStartedAt := time.Now()
 	present, err := tb.loadDownloadPresent(ctx)
 	tb.downloadPresentMu.Lock()
 	defer tb.downloadPresentMu.Unlock()
@@ -936,6 +941,23 @@ func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
 	tb.downloadPresent = present
 	tb.downloadPresentLoadedAt = time.Now()
 	tb.downloadPresentErr = nil
+	// Preserve direct present confirmations recorded during this reload:
+	// the snapshot pages may have been captured before such a confirmation,
+	// so installing it as-is would resurrect a superseded missing verdict.
+	// Entries are consumed by the install either way; a confirmation older
+	// than this load was superseded by the snapshot itself, and one beaten
+	// by a newer direct loss stays lost via downloadMissing.
+	for id, at := range tb.downloadPresentConfirmed {
+		delete(tb.downloadPresentConfirmed, id)
+		if at.Before(loadStartedAt) {
+			continue
+		}
+		if missAt, ok := tb.downloadMissing[id]; ok && missAt.After(at) {
+			continue
+		}
+		present[id] = true
+		delete(tb.downloadMissing, id)
+	}
 	return nil
 }
 
@@ -1177,16 +1199,26 @@ func (tb *Torbox) hasPresentCache() bool {
 	return tb.downloadPresent != nil
 }
 
+// recordPresentLocked remembers a direct present confirmation. The caller
+// holds downloadPresentMu.
+func (tb *Torbox) recordPresentLocked(id string) {
+	if tb.downloadPresent != nil {
+		tb.downloadPresent[id] = true
+	}
+	if tb.downloadPresentConfirmed == nil {
+		tb.downloadPresentConfirmed = make(map[string]time.Time)
+	}
+	tb.downloadPresentConfirmed[id] = time.Now()
+	delete(tb.downloadMissing, id)
+}
+
 // recordDownloadPresence remembers one direct presence confirmation so the
 // other files of a missing torrent short-circuit without another lookup.
 func (tb *Torbox) recordDownloadPresence(id string, present bool) {
 	tb.downloadPresentMu.Lock()
 	defer tb.downloadPresentMu.Unlock()
 	if present {
-		if tb.downloadPresent != nil {
-			tb.downloadPresent[id] = true
-		}
-		delete(tb.downloadMissing, id)
+		tb.recordPresentLocked(id)
 		return
 	}
 	if tb.downloadMissing == nil {
@@ -1507,8 +1539,7 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		if tb.downloadPresent == nil {
 			tb.downloadPresent = make(map[string]bool)
 		}
-		tb.downloadPresent[torrentID] = true
-		delete(tb.downloadMissing, torrentID)
+		tb.recordPresentLocked(torrentID)
 		return nil
 	}
 	if tb.downloadMissing == nil {

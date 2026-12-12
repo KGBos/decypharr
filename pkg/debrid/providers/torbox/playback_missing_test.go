@@ -441,6 +441,103 @@ func TestPlaybackDoesNotStallBehindSlowRepairListing(t *testing.T) {
 	}
 }
 
+// A listing reload that captured a torrent as missing, then stalled, must
+// not overwrite a successful playback confirmation recorded during the
+// reload when it installs its snapshot: opening a second file of that
+// torrent must still resolve instead of reporting HosterUnavailableError.
+func TestReloadPreservesPlaybackConfirmationRecordedDuringLoad(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unblock()
+
+	var requestdlCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/torrents/mylist":
+			q := r.URL.Query()
+			if q.Get("id") != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": map[string]any{"id": 1, "download_present": true}})
+				return
+			}
+			switch q.Get("offset") {
+			case "0", "":
+				// Captured while torrent 1 was missing.
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 1, "download_present": false}}})
+			case "1":
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-release
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{{"id": 2, "download_present": true}}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": []map[string]any{}})
+			}
+		case requestdlPath:
+			requestdlCount.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "data": "https://cdn.example.test/movie"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	tb := playbackTorbox(t, server.URL, time.Hour)
+
+	// Stale cache, so the repair check reloads, but with no fresh verdict
+	// for torrent 1, so playback still confirms it directly.
+	tb.downloadPresentMu.Lock()
+	tb.downloadPresent = map[string]bool{"9": true}
+	tb.downloadPresentLoadedAt = time.Now().Add(-downloadPresentTTL - time.Minute)
+	tb.downloadPresentMu.Unlock()
+
+	checkDone := make(chan error, 1)
+	go func() {
+		checkDone <- tb.CheckFile(context.Background(), "", "torbox://2/0")
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("repair listing load never reached the server")
+	}
+
+	// Playback confirms torrent 1 present while the reload is stalled.
+	dl, err := tb.GetDownloadLinkForPlayback(context.Background(), "1", &types.File{Id: "2", Link: "torbox://1/2", Name: "movie"})
+	if err != nil {
+		t.Fatalf("playback during reload: %v", err)
+	}
+	if dl.DownloadLink != "https://cdn.example.test/movie" {
+		t.Fatalf("playback during reload: link=%q", dl.DownloadLink)
+	}
+	if got := requestdlCount.Load(); got != 1 {
+		t.Fatalf("requestdl calls=%d, want 1", got)
+	}
+
+	unblock()
+	select {
+	case err := <-checkDone:
+		if err != nil {
+			t.Fatalf("repair check after release: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("repair CheckFile never finished after the listing was released")
+	}
+
+	// A second file of the same torrent must not be reported unavailable
+	// by the snapshot the reload installed.
+	dl, err = tb.GetDownloadLinkForPlayback(context.Background(), "1", &types.File{Id: "3", Link: "torbox://1/3", Name: "movie2"})
+	if err != nil {
+		t.Fatalf("second playback after reload: %v", err)
+	}
+	if dl.DownloadLink != "https://cdn.example.test/movie" {
+		t.Fatalf("second playback after reload: link=%q", dl.DownloadLink)
+	}
+	if got := requestdlCount.Load(); got != 2 {
+		t.Fatalf("requestdl calls=%d, want 2", got)
+	}
+}
+
 // A present torrent resolves through requestdl exactly once, unchanged.
 func TestPlaybackResolvesPresentTorrent(t *testing.T) {
 	srv := &presenceServer{present: map[int]bool{1: true}}
