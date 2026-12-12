@@ -938,25 +938,39 @@ func (tb *Torbox) refreshDownloadPresent(ctx context.Context) error {
 		}
 		return err
 	}
+	// The snapshot is timestamped at capture (loadStartedAt), not at
+	// install: crediting it with install time would let a slow reload's
+	// older page outrank direct verdicts recorded while it was in flight.
 	tb.downloadPresent = present
-	tb.downloadPresentLoadedAt = time.Now()
+	tb.downloadPresentLoadedAt = loadStartedAt
 	tb.downloadPresentErr = nil
-	// Preserve direct present confirmations recorded during this reload:
-	// the snapshot pages may have been captured before such a confirmation,
-	// so installing it as-is would resurrect a superseded missing verdict.
-	// Entries are consumed by the install either way; a confirmation older
-	// than this load was superseded by the snapshot itself, and one beaten
-	// by a newer direct loss stays lost via downloadMissing.
-	for id, at := range tb.downloadPresentConfirmed {
+	// Re-apply direct verdicts recorded during this reload, in both
+	// directions: the snapshot pages may have been captured before such a
+	// verdict, so installing it as-is would resurrect a superseded result.
+	// For each torrent the newest direct verdict at or after the capture
+	// wins; present entries are consumed by the install either way, a
+	// winning loss stays recorded in downloadMissing, and verdicts older
+	// than this load were superseded by the snapshot itself.
+	replayed := make(map[string]bool)
+	for id := range tb.downloadPresentConfirmed {
+		replayed[id] = true
+	}
+	for id := range tb.downloadMissing {
+		replayed[id] = true
+	}
+	for id := range replayed {
+		presentAt, hasPresent := tb.downloadPresentConfirmed[id]
+		missAt, hasMiss := tb.downloadMissing[id]
 		delete(tb.downloadPresentConfirmed, id)
-		if at.Before(loadStartedAt) {
-			continue
+		presentDuring := hasPresent && !presentAt.Before(loadStartedAt)
+		lossDuring := hasMiss && !missAt.Before(loadStartedAt)
+		switch {
+		case presentDuring && (!lossDuring || presentAt.After(missAt)):
+			present[id] = true
+			delete(tb.downloadMissing, id)
+		case lossDuring:
+			present[id] = false
 		}
-		if missAt, ok := tb.downloadMissing[id]; ok && missAt.After(at) {
-			continue
-		}
-		present[id] = true
-		delete(tb.downloadMissing, id)
 	}
 	return nil
 }
