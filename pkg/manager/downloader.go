@@ -119,9 +119,9 @@ func (d *Downloader) process(ctx context.Context, entry *storage.Entry, mountPat
 		if err := d.completeEntry(entry); err != nil {
 			return err
 		}
-		// Remove entry from queue
-		_ = d.manager.queue.Delete(entry.InfoHash, true, nil)
-		return nil
+		// This action never created local files. A matching folder may
+		// belong to another download.
+		return d.manager.queue.Delete(entry.InfoHash, false, nil)
 	default:
 		return d.processSymlink(ctx, entry, mountPath)
 	}
