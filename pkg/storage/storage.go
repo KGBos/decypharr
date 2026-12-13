@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,6 +49,10 @@ type Storage struct {
 	dir         string
 	logger      zerolog.Logger
 
+	// Entry and folder writes span multiple buckets. Serialize writers so
+	// two refresh workers cannot replace the same folder from stale reads.
+	catalogMu sync.Mutex
+
 	healthCountsMu      sync.Mutex
 	healthCounts        map[HealthStatus]int
 	healthCountsBuiltAt time.Time
@@ -57,7 +62,11 @@ func createItemStores(baseDir string, baseOptions appendstore.Options) (map[stri
 	items := make(map[string]*bucket)
 	for _, name := range storeNames {
 		path := filepath.Join(baseDir, name+".db")
-		store, err := appendstore.Open(path, baseOptions)
+		options := baseOptions
+		if name == "entries" {
+			options.IndexedFields = slices.Concat(baseOptions.IndexedFields, []string{attributeName})
+		}
+		store, err := appendstore.Open(path, options)
 		if err != nil {
 			for _, it := range items {
 				_ = it.Close()

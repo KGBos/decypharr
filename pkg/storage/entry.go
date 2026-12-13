@@ -14,6 +14,9 @@ import (
 
 // AddOrUpdate adds or updates an entry
 func (s *Storage) AddOrUpdate(entry *Entry) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+
 	entry.UpdatedAt = time.Now()
 
 	if err := s.assignFileIDs(entry); err != nil {
@@ -242,6 +245,9 @@ func (s *Storage) MigrateMetadata() (int, error) {
 
 // Delete removes an entry.
 func (s *Storage) Delete(infohash string) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+
 	entry, err := s.Get(infohash)
 	if err != nil {
 		return fmt.Errorf("read entry %q before deletion: %w", infohash, err)
