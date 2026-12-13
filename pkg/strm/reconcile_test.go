@@ -190,6 +190,9 @@ func TestStrmRemoveEntry(t *testing.T) {
 
 	// Synchronous variant of RemoveEntryAsync's work for the test: reuse the
 	// async trigger and wait for the folder to disappear.
+	if err := m.storage.Delete(entry.InfoHash); err != nil {
+		t.Fatal(err)
+	}
 	m.RemoveEntryAsync(entry)
 	for i := 0; i < 100; i++ {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -343,5 +346,19 @@ func TestCancelledSweepDoesNotPruneOrphan(t *testing.T) {
 	}
 	if _, err := os.Stat(orphan); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDelayedRemovalPreservesReimport(t *testing.T) {
+	r := newTestReconciler(t)
+	old := addStrmTestEntry(t, r, strings.Repeat("a", 40), "same", "movie.mkv")
+	if err := r.storage.Delete(old.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	fresh := addStrmTestEntry(t, r, old.InfoHash, old.Name, "movie.mkv")
+	targets := r.syncEntry(t.Context(), fresh, &Report{})
+	r.removeEntry(config.Get(), old)
+	if got := mustRead(t, targets[0].path); got != targets[0].content {
+		t.Fatal(got)
 	}
 }

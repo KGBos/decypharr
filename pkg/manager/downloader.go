@@ -629,12 +629,6 @@ func (d *Downloader) processUsenetDownload(ctx context.Context, entry *storage.E
 	for _, file := range files {
 		p.Go(func() error {
 			destPath := filepath.Join(downloadedFolder, file.Name)
-			destFile, err := os.Create(destPath)
-			if err != nil {
-				return fmt.Errorf("failed to create file %s: %w", file.Name, err)
-			}
-			defer destFile.Close()
-
 			progressCallback := func(downloaded int64, speed int64) {
 				progressMu.Lock()
 				defer progressMu.Unlock()
@@ -652,8 +646,9 @@ func (d *Downloader) processUsenetDownload(ctx context.Context, entry *storage.E
 				}
 			}
 
-			if err := d.manager.usenet.Download(ctx, entry.InfoHash, file.Name, destFile, progressCallback); err != nil {
-				_ = os.Remove(destPath)
+			if err := publishNZBFile(ctx, destPath, func(w io.Writer) error {
+				return d.manager.usenet.Download(ctx, entry.InfoHash, file.Name, w, progressCallback)
+			}); err != nil {
 				return fmt.Errorf("failed to download %s: %w", file.Name, err)
 			}
 
@@ -946,4 +941,30 @@ func (d *Downloader) logDownloadCompletion(filename string, startTime time.Time,
 		Dur("duration", elapsed).
 		Float64("speed_mbps", speedMBps).
 		Msg("download transfer completed")
+}
+
+// Stage on the destination filesystem so only a complete, closed download
+// replaces an existing file. Use ordinary file creation to honor the umask.
+func publishNZBFile(ctx context.Context, dest string, download func(io.Writer) error) error {
+	dir, err := os.MkdirTemp(filepath.Dir(dest), ".nzb-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	tmp := filepath.Join(dir, "payload")
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	err = download(f)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dest)
 }

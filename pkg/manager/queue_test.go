@@ -1,6 +1,9 @@
 package manager
 
 import (
+	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -183,5 +186,44 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 				t.Fatalf("removed = %v, want %v", removed, tc.removed)
 			}
 		})
+	}
+}
+
+func TestNZBPublicationPreservesExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "media")
+	if err := os.WriteFile(dest, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"short", "cancel", "success"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		err := publishNZBFile(ctx, dest, func(w io.Writer) error {
+			if _, err := io.WriteString(w, "replacement"); err != nil {
+				return err
+			}
+			if mode == "short" {
+				return io.ErrUnexpectedEOF
+			}
+			if mode == "cancel" {
+				cancel()
+			}
+			return nil
+		})
+		cancel()
+		want := "original"
+		if mode == "success" {
+			want = "replacement"
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, context.Canceled) {
+			t.Fatal(mode, err)
+		}
+		if data, err := os.ReadFile(dest); err != nil || string(data) != want {
+			t.Fatal(mode, string(data), err)
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+			t.Fatal(files, err)
+		}
 	}
 }

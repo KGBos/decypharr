@@ -3,6 +3,7 @@ package strm
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -370,30 +372,39 @@ func (s *Reconciler) RemoveEntryAsync(entry *storage.Entry) {
 	if !cfg.Strm.Active() {
 		return
 	}
-	go func() {
-		dir := entryDir(cfg, entry)
-		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
-				return nil
-			}
-			content, err := readStrm(path)
-			if err != nil {
-				return nil
-			}
-			if infohash, _, ok := ParseURL(content); ok && infohash == entry.InfoHash {
-				_ = os.Remove(path)
-			}
+	go s.removeEntry(cfg, entry)
+}
+
+func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	// A later import may already own these paths. Only a confirmed absence
+	// authorizes cleanup, including when the old store is shutting down.
+	if _, err := s.storage.Get(entry.InfoHash); !errors.Is(err, appendstore.ErrKeyNotFound) || s.ctx.Err() != nil {
+		return
+	}
+	dir := entryDir(cfg, entry)
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
-		})
-		// Sidecars carry no signature; remove them by name while we still
-		// know the entry's file list.
-		for _, f := range entry.Files {
-			if IsSidecar(f.Name) {
-				_ = os.Remove(filepath.Join(dir, f.Name))
-			}
 		}
-		pruneEmptyDirs(dir, cfg.Strm.Path)
-	}()
+		content, err := readStrm(path)
+		if err != nil {
+			return nil
+		}
+		if infohash, _, ok := ParseURL(content); ok && infohash == entry.InfoHash {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+	// Sidecars carry no signature; remove them by name while we still
+	// know the entry's file list.
+	for _, f := range entry.Files {
+		if IsSidecar(f.Name) {
+			_ = os.Remove(filepath.Join(dir, f.Name))
+		}
+	}
+	pruneEmptyDirs(dir, cfg.Strm.Path)
 }
 
 // pruneEmptyDirs removes empty directories from dir up to (excluding) root.

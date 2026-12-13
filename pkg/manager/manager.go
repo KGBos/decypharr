@@ -746,13 +746,12 @@ func (m *Manager) DeleteEntry(infohash string, removePlacements bool) error {
 	if err != nil {
 		return err
 	}
-	// Delete active placements from debrid clients
-	if removePlacements {
-		go m.RemoveTorrentPlacements(torr)
-	}
-
 	if err := m.storage.Delete(infohash); err != nil {
 		return err
+	}
+	// A failed local deletion must leave the provider copy available.
+	if removePlacements {
+		go m.RemoveTorrentPlacements(torr)
 	}
 	m.strm.RemoveEntryAsync(torr)
 	// Refresh entry cache

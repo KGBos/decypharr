@@ -3,7 +3,10 @@ package manager
 import (
 	"context"
 	"errors"
+	"github.com/sirrobot01/appendstore"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -111,4 +114,56 @@ func TestRefreshReportsWorkerError(t *testing.T) {
 	if err := m.refreshTorrents(t.Context(), "cloud", inventoryClient{}); err == nil {
 		t.Fatal("missing provider worker reported success")
 	}
+}
+
+type deletionRecorder struct {
+	debrid.Client
+	deleted chan string
+}
+
+func (c deletionRecorder) DeleteTorrent(id string) error { c.deleted <- id; return nil }
+
+func TestLocalDeleteFailureKeepsProviderCopy(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	dir := t.TempDir()
+	store, err := storage.NewStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &storage.Entry{InfoHash: "hash", Protocol: config.ProtocolTorrent, Name: "movie", ActiveProvider: "cloud", Providers: map[string]*storage.ProviderEntry{"cloud": {Provider: "cloud", ID: "remote"}}}
+	if err := store.AddOrUpdate(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err := appendstore.Open(filepath.Join(dir, "items.db"), appendstore.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Put(e.GetFolder(), []byte{255}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := index.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = storage.NewStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	synctest.Test(t, func(t *testing.T) {
+		m := &Manager{storage: store, clients: xsync.NewMap[string, debrid.Client]()}
+		calls := make(chan string, 1)
+		m.clients.Store("cloud", deletionRecorder{deleted: calls})
+		if err := m.DeleteEntry("hash", true); err == nil {
+			t.Fatal("corrupt folder accepted")
+		}
+		synctest.Wait()
+		if len(calls) != 0 {
+			t.Fatal("remote deletion started despite failed local cleanup")
+		}
+	})
 }
