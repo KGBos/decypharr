@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
@@ -117,13 +116,12 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 ) {
 	newTorrents = make([]*types.Torrent, 0, 100)
 	removals = make(map[string]string)
-	cachedInfoHashes := make(map[string]bool, len(remoteTorrentsByHash))
 
 	err = m.storage.ForEachBatch(refreshBatchSize, func(batch []*storage.Entry) error {
 		for _, entry := range batch {
-			cachedInfoHashes[entry.InfoHash] = true
 
 			currentTorrent, onRemote := remoteTorrentsByHash[entry.InfoHash]
+			delete(remoteTorrentsByHash, entry.InfoHash)
 			oldPlacement, placementOnDebrid := entry.Providers[provider]
 
 			if placementOnDebrid {
@@ -152,12 +150,9 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 	}
 
 	// Check for brand new torrents (not in cache at all)
-	for infohash, t := range remoteTorrentsByHash {
-		if !cachedInfoHashes[infohash] {
-			newTorrents = append(newTorrents, t)
-		}
+	for _, t := range remoteTorrentsByHash {
+		newTorrents = append(newTorrents, t)
 	}
-
 	return newTorrents, removals, nil
 }
 
@@ -216,7 +211,7 @@ func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 	// GetReader the debrid client
 	client := m.ProviderClient(t.Debrid)
 	if client == nil {
-		return nil, nil
+		return nil, fmt.Errorf("provider %q unavailable", t.Debrid)
 	}
 
 	// Check if files are complete - only make API call if needed
@@ -239,63 +234,49 @@ func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 		addedOn = time.Now()
 	}
 
-	// Check if we have an existing managed torrent
-	// Note: This is a database read per torrent - could be optimized with batch reads
-	// or an in-memory cache, but storage.GetReader is likely fast (indexed by InfoHash)
-	mt, err := m.storage.Get(t.InfoHash)
-	if err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
-		return nil, err
+	// Build a provider-only candidate. Storage reads the latest local state
+	// once under its writer lock and keeps any existing file identities.
+	var magnet *utils.Magnet
+	if t.Magnet == nil || t.Magnet.Link == "" {
+		magnet = utils.ConstructMagnet(t.InfoHash, t.Name)
+	} else {
+		magnet = t.Magnet
 	}
-	if err != nil {
-		// Create new managed torrent
-		var magnet *utils.Magnet
-		if t.Magnet == nil || t.Magnet.Link == "" {
-			magnet = utils.ConstructMagnet(t.InfoHash, t.Name)
-		} else {
-			magnet = t.Magnet
-		}
-		size := t.Size
-		if size == 0 {
-			size = t.Bytes
-		}
-		mt = &storage.Entry{
-			Protocol:         config.ProtocolTorrent,
-			InfoHash:         t.InfoHash,
-			Name:             t.Name,
-			OriginalFilename: t.OriginalFilename,
-			Size:             size,
-			Bytes:            size,
-			Magnet:           magnet.Link,
-			ActiveProvider:   t.Debrid,
-			Providers:        make(map[string]*storage.ProviderEntry),
-			Files:            make(map[string]*storage.File),
-			Status:           t.Status,
-			Progress:         t.Progress,
-			Speed:            t.Speed,
-			Seeders:          t.Seeders,
-			IsComplete:       len(t.Files) > 0,
-			Bad:              false,
-			AddedOn:          addedOn,
-			CreatedAt:        addedOn,
-			UpdatedAt:        time.Now(),
-		}
+	size := t.Size
+	if size == 0 {
+		size = t.Bytes
 	}
-
-	// Populate global Files metadata (only if empty)
-	if len(mt.Files) == 0 {
-		for _, f := range t.GetFiles() {
-			mt.Files[f.Name] = &storage.File{
-				Name:      f.Name,
-				Size:      f.Size,
-				ByteRange: f.ByteRange,
-				Deleted:   f.Deleted,
-				InfoHash:  t.InfoHash,
-				AddedOn:   addedOn,
-			}
+	mt := &storage.Entry{
+		Protocol:         config.ProtocolTorrent,
+		InfoHash:         t.InfoHash,
+		Name:             t.Name,
+		OriginalFilename: t.OriginalFilename,
+		Size:             size,
+		Bytes:            size,
+		Magnet:           magnet.Link,
+		ActiveProvider:   t.Debrid,
+		Providers:        make(map[string]*storage.ProviderEntry),
+		Files:            make(map[string]*storage.File),
+		Status:           t.Status,
+		Progress:         t.Progress,
+		Speed:            t.Speed,
+		Seeders:          t.Seeders,
+		IsComplete:       len(t.Files) > 0,
+		Bad:              false,
+		AddedOn:          addedOn,
+		CreatedAt:        addedOn,
+		UpdatedAt:        time.Now(),
+	}
+	for _, f := range t.GetFiles() {
+		mt.Files[f.Name] = &storage.File{
+			Name:      f.Name,
+			Size:      f.Size,
+			ByteRange: f.ByteRange,
+			Deleted:   f.Deleted,
+			InfoHash:  t.InfoHash,
+			AddedOn:   addedOn,
 		}
 	}
-
-	// AddOrUpdate or update placement
 	placement := mt.AddTorrentProvider(t)
 	placement.Progress = t.Progress
 	if t.Status == types.TorrentStatusDownloaded {

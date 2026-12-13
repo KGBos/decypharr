@@ -19,6 +19,7 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 
 	return s.addOrUpdate(entry)
 }
+
 func (s *Storage) addOrUpdate(entry *Entry) error {
 	entry.UpdatedAt = time.Now()
 
@@ -242,6 +243,7 @@ func (s *Storage) Delete(infohash string) error {
 
 	return s.deleteEntry(infohash)
 }
+
 func (s *Storage) deleteEntry(infohash string) error {
 	entry, err := s.Get(infohash)
 	if err != nil {

@@ -104,3 +104,11 @@ func TestRefreshDiscardsListingAfterCancellation(t *testing.T) {
 		t.Fatalf("canceled refresh = %v", err)
 	}
 }
+
+func TestRefreshReportsWorkerError(t *testing.T) {
+	q, _, _ := newQueueDeleteTest(t)
+	m := &Manager{storage: q.storage, clients: xsync.NewMap[string, debrid.Client](), logger: zerolog.Nop()}
+	if err := m.refreshTorrents(t.Context(), "cloud", inventoryClient{}); err == nil {
+		t.Fatal("missing provider worker reported success")
+	}
+}
