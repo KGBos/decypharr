@@ -95,3 +95,29 @@ func TestAvailabilityRejectsIncompleteResponses(t *testing.T) {
 		t.Fatalf("incomplete response = %v, %v", result, err)
 	}
 }
+
+func TestGetTorrentsReportsIncompleteTransferDetails(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/transfer/list", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"status":"success","transfers":[
+			{"id":"first","status":"finished","file_id":"1"},
+			{"id":"second","status":"finished","file_id":"2"}]}`)
+	})
+	mux.HandleFunc("GET /api/item/details", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("id") == "1" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `{"status":"success","id":"2","name":"movie.mkv","size":1024,"link":"https://example.test/movie"}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	pm := &Premiumize{Host: server.URL, client: request.New(request.WithMaxRetries(0))}
+	got, err := pm.GetTorrents()
+	if err == nil || len(got) != 1 || got[0].Id != "second" {
+		t.Fatalf("incomplete inventory = %v, %v", got, err)
+	}
+}

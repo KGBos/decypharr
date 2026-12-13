@@ -757,9 +757,7 @@ func (r *RealDebrid) GetDownloadLink(ctx context.Context, id string, file *types
 	return r.accountsManager.GetDownloadLink(ctx, id, file, r.fetchDownloadLink)
 }
 
-func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, error) {
-	torrents := make([]*types.Torrent, 0)
-
+func (r *RealDebrid) getTorrents(offset int, limit int) (int, []TorrentsResponse, error) {
 	queryParams := make(map[string]string)
 	if offset > 0 {
 		queryParams["offset"] = fmt.Sprintf("%d", offset)
@@ -771,7 +769,7 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 	// Need to get headers, so we create request manually
 	u, err := url.Parse(r.Host + "/torrents")
 	if err != nil {
-		return 0, torrents, err
+		return 0, nil, err
 	}
 	q := u.Query()
 	for k, v := range queryParams {
@@ -781,87 +779,76 @@ func (r *RealDebrid) getTorrents(offset int, limit int) (int, []*types.Torrent, 
 
 	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
 	if err != nil {
-		return 0, torrents, err
+		return 0, nil, err
 	}
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return 0, torrents, err
+		return 0, nil, err
 	}
 	defer request.DrainAndClose(resp.Body)
 
 	if resp.StatusCode == http.StatusNoContent {
-		return 0, torrents, nil
+		return 0, nil, nil
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, torrents, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
+		return 0, nil, fmt.Errorf("realdebrid API error: %d", resp.StatusCode)
 	}
 
 	var data []TorrentsResponse
 	if err := request.DecodeJSON(resp, &data); err != nil {
-		return 0, torrents, err
+		return 0, nil, err
 	}
 
 	totalItems, _ := strconv.Atoi(resp.Header.Get("X-Total-Count"))
-	for _, t := range data {
-		if t.Status != "downloaded" {
-			continue
-		}
-		t := &types.Torrent{
-			Id:               t.Id,
-			Name:             t.Filename,
-			Bytes:            t.Bytes,
-			Progress:         t.Progress,
-			Status:           types.TorrentStatusDownloaded,
-			Filename:         t.Filename,
-			OriginalFilename: t.Filename,
-			Links:            t.Links,
-			Files:            make(map[string]types.File),
-			InfoHash:         t.Hash,
-			Debrid:           r.config.Name,
-			Added:            t.Added,
-		}
-		for _, f := range t.Files {
-			t.Files[f.Name] = f
-		}
-		torrents = append(torrents, t)
-	}
-	return totalItems, torrents, nil
+	return totalItems, data, nil
 }
 
 func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 	limit := 1000
-	if r.config.Limit != 0 {
-		limit = r.config.Limit
+	if r.config.Limit > 0 {
+		limit = min(limit, r.config.Limit)
 	}
-	hardLimit := r.config.Limit
-
-	allTorrents := make([]*types.Torrent, 0)
-	var fetchError error
-	offset := 0
+	var allTorrents []*types.Torrent
+	offset, expected := 0, 0
 	for {
-		_, torrents, err := r.getTorrents(offset, limit)
+		total, data, err := r.getTorrents(offset, limit)
 		if err != nil {
-			fetchError = err
-			break
+			return nil, err
 		}
-		totalTorrents := len(torrents)
-		if totalTorrents == 0 {
-			break
+		expected = max(expected, total)
+		if len(data) == 0 {
+			if offset < expected {
+				return nil, fmt.Errorf("realdebrid listing ended after %d of %d torrents", offset, expected)
+			}
+			return allTorrents, nil
 		}
-		allTorrents = append(allTorrents, torrents...)
-		offset += totalTorrents
-		if hardLimit != 0 && len(allTorrents) >= hardLimit {
-			break
+		// The provider counts all rows, including unfinished transfers.
+		offset += len(data)
+		for _, t := range data {
+			if t.Status != "downloaded" {
+				continue
+			}
+			allTorrents = append(allTorrents, &types.Torrent{
+				Id:               t.Id,
+				Name:             t.Filename,
+				Bytes:            t.Bytes,
+				Progress:         t.Progress,
+				Status:           types.TorrentStatusDownloaded,
+				Filename:         t.Filename,
+				OriginalFilename: t.Filename,
+				Links:            t.Links,
+				Files:            make(map[string]types.File),
+				InfoHash:         t.Hash,
+				Debrid:           r.config.Name,
+				Added:            t.Added,
+			})
+			if r.config.Limit > 0 && len(allTorrents) >= r.config.Limit {
+				return allTorrents, nil
+			}
 		}
 	}
-
-	if fetchError != nil {
-		return nil, fetchError
-	}
-
-	return allTorrents, nil
 }
 
 func (r *RealDebrid) RefreshDownloadLinks() error {

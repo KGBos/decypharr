@@ -316,17 +316,20 @@ func (pm *Premiumize) GetTorrents() ([]*types.Torrent, error) {
 		return nil, err
 	}
 	torrents := make([]*types.Torrent, 0, len(transfers))
+	var firstErr error
 	for _, tr := range transfers {
 		torrent, err := pm.transferToTorrent(tr, "")
 		if err != nil {
-			pm.logger.Warn().Err(err).Str("transfer_id", tr.ID).Msg("Skipping Premiumize transfer")
+			if firstErr == nil {
+				firstErr = fmt.Errorf("incomplete Premiumize listing at transfer %q: %w", tr.ID, err)
+			}
 			continue
 		}
 		if torrent.Status == types.TorrentStatusDownloaded {
 			torrents = append(torrents, torrent)
 		}
 	}
-	return torrents, nil
+	return torrents, firstErr
 }
 
 func (pm *Premiumize) listTransfers() ([]premiumizeTransfer, error) {

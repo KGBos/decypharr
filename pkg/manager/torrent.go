@@ -2,6 +2,8 @@ package manager
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,33 +65,36 @@ func (m *Manager) refreshTorrents(ctx context.Context, provider string, debridCl
 }
 
 // doRefreshTorrents performs the actual refresh logic
-func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridClient debrid.Client) error {
-	remote, err := debridClient.GetTorrents()
-	if err != nil {
-		m.logger.Error().Err(err).Str("debrid", provider).Msg("Failed to get remote")
+func (m *Manager) doRefreshTorrents(ctx context.Context, provider string, debridClient debrid.Client) error {
+	remote, listErr := debridClient.GetTorrents()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
 	if len(remote) == 0 {
-		m.logger.Debug().Str("debrid", provider).Msg("No remote found")
-		return nil
+		return listErr
 	}
 
-	// Build map of current remote by infohash
+	// A capped listing can omit healthy placements. Keep both sole and
+	// secondary placements until a complete refresh confirms their removal.
+	cfg := debridClient.Config()
+	capped := cfg.Provider == "realdebrid" && cfg.Limit > 0 && len(remote) >= cfg.Limit
 	remoteTorrentsByHash := make(map[string]*types.Torrent, len(remote))
 	for _, t := range remote {
-		old, exists := remoteTorrentsByHash[t.InfoHash]
-		if !exists {
-			remoteTorrentsByHash[t.InfoHash] = t
+		if t == nil || t.InfoHash == "" {
+			return fmt.Errorf("invalid torrent in %s listing: missing infohash", provider)
 		}
-		if exists && t.Added.After(old.Added) {
+		old, exists := remoteTorrentsByHash[t.InfoHash]
+		if !exists || t.Added.After(old.Added) {
 			remoteTorrentsByHash[t.InfoHash] = t
 		}
 	}
 
 	// Detect changes by streaming through cached entries
-	newTorrents, torrentsToUpdate, torrentsToDelete, err := m.detectTorrentChanges(provider, remoteTorrentsByHash)
+	newTorrents, torrentsToUpdate, torrentsToDelete, err := m.detectTorrentChanges(provider, remoteTorrentsByHash, listErr == nil && !capped)
 	if err != nil {
+		return errors.Join(listErr, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -118,11 +123,11 @@ func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridCl
 	// Wait for concurrent update to finish
 	updateWg.Wait()
 
-	return nil
+	return listErr
 }
 
 // detectTorrentChanges streams through cached entries and detects what changed
-func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map[string]*types.Torrent) (
+func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map[string]*types.Torrent, allowPrune bool) (
 	newTorrents []*types.Torrent,
 	torrentsToUpdate []*storage.Entry,
 	torrentsToDelete []string,
@@ -142,6 +147,9 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 
 			if placementOnDebrid {
 				if !onRemote {
+					if !allowPrune {
+						continue
+					}
 					entry.RemoveProvider(provider, nil)
 					if len(entry.Providers) == 0 {
 						torrentsToDelete = append(torrentsToDelete, entry.InfoHash)

@@ -39,7 +39,7 @@ func TestTorrentResponses(t *testing.T) {
 				var torrent *types.Torrent
 				if list {
 					var torrents []*types.Torrent
-					torrents, err = provider.getTorrents(1, 100)
+					_, torrents, err = provider.getTorrents(1, 100)
 					if err == nil && len(torrents) == 1 {
 						torrent = torrents[0]
 					}
@@ -66,5 +66,33 @@ func TestTorrentResponses(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGetTorrentsContinuesPastUnfinishedPage(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("page") {
+		case "0":
+			fmt.Fprint(w, `{"success":true,"value":[{"status":100,"hashString":"first"}]}`)
+		case "1":
+			fmt.Fprint(w, `{"success":true,"value":[{"status":10,"hashString":"pending"}]}`)
+		case "2":
+			fmt.Fprint(w, `{"success":true,"value":[{"status":100,"hashString":"last"}]}`)
+		default:
+			fmt.Fprint(w, `{"success":true,"value":[]}`)
+		}
+	}))
+	defer server.Close()
+	dl, err := New(config.Debrid{Name: "debridlink"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dl.Host = server.URL
+	got, err := dl.GetTorrents()
+	if err != nil || len(got) != 2 || got[0].InfoHash != "first" || got[1].InfoHash != "last" {
+		t.Fatalf("completed torrents = %v, %v", got, err)
 	}
 }

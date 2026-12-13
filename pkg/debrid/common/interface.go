@@ -21,6 +21,8 @@ type Client interface {
 	IsAvailable(infohashes []string) (map[string]bool, error)
 	UpdateTorrent(torrent *types.Torrent) error
 	GetTorrent(torrentId string) (*types.Torrent, error)
+	// GetTorrents may return confirmed rows alongside a listing error.
+	// Missing rows in a partial or capped listing cannot establish deletions.
 	GetTorrents() ([]*types.Torrent, error)
 	Config() config.Debrid
 	Logger() zerolog.Logger
