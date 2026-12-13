@@ -370,6 +370,7 @@ func (e *Entry) RemoveProvider(debridName string, cleanup func(providerEntry *Pr
 
 	// If the providerEntry is the active providerEntry, find a new active providerEntry
 	if e.ActiveProvider == debridName {
+		e.ActiveProvider = ""
 		e.SwitchToNextProvider()
 	}
 

@@ -426,8 +426,9 @@ func (dl *DebridLink) GetDownloadUncached() bool {
 
 func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
 	var torrents []*types.Torrent
+	seen := make(map[string]bool)
 	for page := 0; ; page++ {
-		rows, completed, err := dl.getTorrents(page, 100)
+		rows, completed, err := dl.getTorrents(page, 100, seen)
 		if err != nil {
 			return torrents, err
 		}
@@ -517,7 +518,7 @@ func (dl *DebridLink) RefreshDownloadLinks() error {
 	return dl.accountsManager.RefreshLinks(dl.fetchDownloadLinks)
 }
 
-func (dl *DebridLink) getTorrents(page, perPage int) (int, []*types.Torrent, error) {
+func (dl *DebridLink) getTorrents(page, perPage int, seen map[string]bool) (int, []*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var res torrentInfo
 
@@ -542,6 +543,12 @@ func (dl *DebridLink) getTorrents(page, perPage int) (int, []*types.Torrent, err
 	data := *res.Value
 
 	for _, t := range data {
+		if t.ID != "" {
+			if seen[t.ID] {
+				return 0, nil, fmt.Errorf("debridlink inventory repeated a transfer on page %d", page)
+			}
+			seen[t.ID] = true
+		}
 		if t.Status != 100 {
 			continue
 		}

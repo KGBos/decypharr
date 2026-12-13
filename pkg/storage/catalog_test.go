@@ -183,3 +183,24 @@ func TestPlacementDeltasPreserveConcurrentChanges(t *testing.T) {
 		t.Fatal("lost write error")
 	}
 }
+
+func TestRefreshReplacesMissingActiveProvider(t *testing.T) {
+	s := openTestStorage(t, t.TempDir())
+	e := sharedRelease("hash", "movie")
+	e.ActiveProvider = "gone"
+	e.Providers = map[string]*ProviderEntry{"gone": {Provider: "gone", ID: "old"}, "queued": {Provider: "queued", ID: "pending"}}
+	if err := s.AddOrUpdate(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropPlacement("hash", "gone", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := s.Get("hash"); err != nil || saved.ActiveProvider != "" {
+		t.Fatal(saved, err)
+	}
+	e.Providers["ready"] = &ProviderEntry{Provider: "ready", ID: "new", Status: "downloaded"}
+	saved, err := s.MergePlacement("ready", e)
+	if err != nil || saved.ActiveProvider != "ready" || saved.GetActiveProvider() == nil {
+		t.Fatal(saved, err)
+	}
+}

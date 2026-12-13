@@ -281,7 +281,7 @@ func (s *Storage) MergePlacement(provider string, candidate *Entry) (*Entry, err
 		return nil, err
 	} else {
 		current.Providers[provider] = placement
-		if current.ActiveProvider == "" {
+		if current.GetActiveProvider() == nil {
 			current.ActiveProvider = provider
 		}
 		if len(current.Files) == 0 {

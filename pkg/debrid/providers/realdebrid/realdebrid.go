@@ -811,6 +811,7 @@ func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 		limit = min(limit, r.config.Limit)
 	}
 	var allTorrents []*types.Torrent
+	seen := make(map[string]bool)
 	offset, expected := 0, 0
 	for {
 		total, data, err := r.getTorrents(offset, limit)
@@ -827,6 +828,12 @@ func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 		// The provider counts all rows, including unfinished transfers.
 		offset += len(data)
 		for _, t := range data {
+			if t.Id != "" {
+				if seen[t.Id] {
+					return nil, fmt.Errorf("realdebrid inventory repeated a transfer at offset %d", offset-len(data))
+				}
+				seen[t.Id] = true
+			}
 			if t.Status != "downloaded" {
 				continue
 			}

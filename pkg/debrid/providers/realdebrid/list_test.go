@@ -60,3 +60,21 @@ func TestGetTorrentsRejectsTruncatedListing(t *testing.T) {
 		t.Fatalf("premature end returned %v, %v", got, err)
 	}
 }
+
+func TestRepeatedPendingPage(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("offset") == "2" {
+			w.WriteHeader(204)
+			return
+		}
+		fmt.Fprint(w, `[{"id":"same","status":"queued"}]`)
+	}))
+	defer srv.Close()
+	rd := &RealDebrid{Host: srv.URL, client: request.New(request.WithMaxRetries(0))}
+	if _, err := rd.GetTorrents(); err == nil {
+		t.Fatal("repeated page accepted")
+	}
+}
