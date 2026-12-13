@@ -14,7 +14,7 @@ import (
 // countConns issues 20 requests whose bodies are decoded only far enough to read
 // the leading JSON value, leaving padBytes unread, and reports how many distinct
 // connections the server saw.
-func countConns(t *testing.T, padBytes int, closeBody func(resp *http.Response)) int64 {
+func countConns(t *testing.T, padBytes int) int64 {
 	t.Helper()
 	var conns int64
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -38,28 +38,17 @@ func countConns(t *testing.T, padBytes int, closeBody func(resp *http.Response))
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 			t.Fatal(err)
 		}
-		closeBody(resp)
+		DrainAndCloseResponse(resp)
 	}
 	return atomic.LoadInt64(&conns)
 }
 
-func bareClose(resp *http.Response)  { _ = resp.Body.Close() }
-func drainClose(resp *http.Response) { DrainAndClose(resp.Body) }
-
 func TestDrainAndCloseEnablesReuse(t *testing.T) {
-	const pad = 32 << 10 // unread, but well under maxDrain
+	for _, pad := range []int{64, 32 << 10} {
 
-	if got := countConns(t, pad, drainClose); got != 1 {
-		t.Fatalf("DrainAndClose: expected a single reused connection, got %d", got)
-	}
-}
-
-// A remainder that fits the initial buffered read is already at EOF by the time
-// the decoder stops, so draining changes nothing. This is the common case for
-// small API responses and explains why the helper is not a universal win.
-func TestSmallRemainderReusesWithoutDraining(t *testing.T) {
-	if got := countConns(t, 64, bareClose); got != 1 {
-		t.Fatalf("expected reuse without draining, got %d", got)
+		if got := countConns(t, pad); got != 1 {
+			t.Fatalf("DrainAndClose: expected a single reused connection, got %d", got)
+		}
 	}
 }
 
