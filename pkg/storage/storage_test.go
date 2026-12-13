@@ -9,6 +9,23 @@ import (
 	"github.com/sirrobot01/decypharr/internal/config"
 )
 
+func openTestStorage(t *testing.T, dir string) *Storage {
+	t.Helper()
+	oldPath := config.GetMainPath()
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(func() {
+		config.Reset()
+		config.SetConfigPath(oldPath)
+	})
+	s, err := NewStorage(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
 // writeLegacyDB writes a store log carrying an older format header. Only the
 // header matters: appendstore decides to migrate before it reads any record.
 func writeLegacyDB(t *testing.T, path string, version uint32) {

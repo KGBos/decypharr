@@ -177,6 +177,11 @@ func (m *Manager) processQueuedEntries() {
 		if entry.IsDownloading {
 			continue
 		}
+		// Active NZBs can outlive the Usenet configuration. Leave them
+		// resumable until a client is available again.
+		if entry.IsNZB() && m.usenet == nil {
+			continue
+		}
 		// Skip if a previous tick's goroutine hasn't finished yet for this hash.
 		if _, loaded := m.processingEntries.LoadOrStore(entry.InfoHash, struct{}{}); loaded {
 			continue

@@ -5,6 +5,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
+	"google.golang.org/protobuf/proto"
 )
 
 // ============================================================================
@@ -252,8 +253,14 @@ func ProtoToEntry(pb *EntryProto) *Entry {
 		e.LastErrorTime = &t
 	}
 
-	// Maps
+	// Older NZBs stored a full copy of the Usenet placement under every
+	// filename. Drop only exact duplicates so the next save repairs the row.
+	usenet := pb.Providers["usenet"]
 	for name, pe := range pb.Providers {
+		if e.Protocol == config.ProtocolNZB && name != "usenet" && name != pb.ActiveProvider &&
+			usenet.GetProvider() == "usenet" && usenet.Files[name] != nil && proto.Equal(pe, usenet) {
+			continue
+		}
 		e.Providers[name] = protoToProviderEntry(pe)
 	}
 	for name, f := range pb.Files {

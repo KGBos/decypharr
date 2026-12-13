@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -244,4 +245,35 @@ func TestSeasonPackRemainsIncompleteWhenOneSeasonFails(t *testing.T) {
 			t.Fatalf("completed season was rolled back: %#v, error = %v", completed, err)
 		}
 	}
+}
+
+func TestStopJoinsInitialWorkAndResetsSettings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := &Manager{logger: zerolog.Nop()}
+		m.ctx, m.cancelDownloads = context.WithCancel(t.Context())
+		release := make(chan struct{})
+		cancelled := make(chan struct{})
+		m.startInitialTask(t.Context(), func(ctx context.Context) { <-ctx.Done(); close(cancelled); <-release })
+		synctest.Wait()
+		done := make(chan error, 1)
+		go func() { done <- m.Stop() }()
+		<-cancelled
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("stopped while initial task was using stores")
+		default:
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		m.queueRestored.Store(true)
+		cfg := &config.Config{}
+		cfg.Usenet.ProcessingTimeout = "7m"
+		m.resetDownloadSettings(cfg)
+		if m.queueRestored.Load() || m.usenetTimeout != 7*time.Minute {
+			t.Fatal("retained old settings")
+		}
+	})
 }

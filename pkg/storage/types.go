@@ -287,7 +287,6 @@ func (e *Entry) AddUsenetProvider(metadata *NZB) *ProviderEntry {
 			Link: path.Join(e.MountPath, f.Name),
 			Path: path.Join(e.MountPath, f.Name),
 		}
-		e.Providers[f.Name] = providerEntry
 	}
 	e.Providers["usenet"] = providerEntry
 	return providerEntry
@@ -371,6 +370,7 @@ func (e *Entry) RemoveProvider(debridName string, cleanup func(providerEntry *Pr
 
 	// If the providerEntry is the active providerEntry, find a new active providerEntry
 	if e.ActiveProvider == debridName {
+		e.ActiveProvider = ""
 		e.SwitchToNextProvider()
 	}
 

@@ -190,6 +190,9 @@ func TestStrmRemoveEntry(t *testing.T) {
 
 	// Synchronous variant of RemoveEntryAsync's work for the test: reuse the
 	// async trigger and wait for the folder to disappear.
+	if err := m.storage.Delete(entry.InfoHash); err != nil {
+		t.Fatal(err)
+	}
 	m.RemoveEntryAsync(entry)
 	for i := 0; i < 100; i++ {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
@@ -307,5 +310,77 @@ func TestStrmTargetsDifferBeyondCase(t *testing.T) {
 	}
 	if len(targets) != 2 {
 		t.Fatalf("targets = %+v, want one per video", targets)
+	}
+}
+
+func TestFailedReplacementKeepsPublishedExport(t *testing.T) {
+	r := newTestReconciler(t)
+	first := addStrmTestEntry(t, r, strings.Repeat("1", 40), "first", "first.mkv")
+	firstTargets, _ := r.desired(first)
+	previous := filepath.Join(filepath.Dir(firstTargets[0].path), "previous.strm")
+	mustWrite(t, previous, firstTargets[0].content)
+	e := addStrmTestEntry(t, r, strings.Repeat("2", 40), "movie", "new.mkv")
+	target, _ := r.desired(e)
+	old := filepath.Join(filepath.Dir(target[0].path), "old.strm")
+	mustWrite(t, old, target[0].content)
+	if err := os.Mkdir(target[0].path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := r.Sweep(t.Context())
+	if err != nil || len(rep.Errors) == 0 || rep.Deleted != 0 {
+		t.Fatal(rep, err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelledSweepDoesNotPruneOrphan(t *testing.T) {
+	r := newTestReconciler(t)
+	orphan := filepath.Join(config.Get().Strm.Path, "gone.strm")
+	mustWrite(t, orphan, FileURL("http://example.test", "secret", strings.Repeat("a", 40), "0123456789abcdef", "gone.mkv"))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := r.Sweep(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDelayedRemovalPreservesReimport(t *testing.T) {
+	r := newTestReconciler(t)
+	old := addStrmTestEntry(t, r, strings.Repeat("a", 40), "same", "movie.mkv")
+	if err := r.storage.Delete(old.InfoHash); err != nil {
+		t.Fatal(err)
+	}
+	fresh := addStrmTestEntry(t, r, old.InfoHash, old.Name, "movie.mkv")
+	targets := r.syncEntry(t.Context(), fresh, &Report{})
+	r.removeEntry(config.Get(), old)
+	if got := mustRead(t, targets[0].path); got != targets[0].content {
+		t.Fatal(got)
+	}
+}
+
+func TestRemovalPreservesUnsignedSidecars(t *testing.T) {
+	for _, mode := range []string{"manual", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newTestReconciler(t)
+			cfg := config.Get()
+			old := addStrmTestEntry(t, r, strings.Repeat("a", 40), "Film", "Film.mkv", "Film.srt")
+			if mode == "shared" {
+				addStrmTestEntry(t, r, strings.Repeat("b", 40), "Film", "Film.srt")
+			}
+			path := filepath.Join(cfg.Strm.Path, "Film", "Film.srt")
+			mustWrite(t, path, "keep this subtitle")
+			if err := r.storage.Delete(old.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+			r.removeEntry(cfg, old)
+			if got := mustRead(t, path); got != "keep this subtitle" {
+				t.Fatal(got)
+			}
+		})
 	}
 }

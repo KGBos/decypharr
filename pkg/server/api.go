@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -122,36 +124,25 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 		sortOrder = "desc"
 	}
 
-	allTorrents, err := s.manager.Queue().ListFilter("", config.ProtocolAll, "", nil, "added_on", false)
+	categorySet := make(map[string]bool)
+	filteredTorrents, err := s.manager.Storage().FilterQueued(func(t *storage.Entry) bool {
+		if t.Category != "" {
+			categorySet[t.Category] = true
+		}
+		if (category != "" && category != t.Category) || (state != "" && storage.TorrentState(state) != t.State) {
+			return false
+		}
+		if search != "" && !strings.Contains(strings.ToLower(t.Name+" "+t.InfoHash), search) {
+			return false
+		}
+		t.Sanitize()
+		return true
+	})
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to read the download queue")
 		s.sendJSONError(w, "Failed to read the download queue", http.StatusInternalServerError)
 		return
 	}
-	for _, t := range allTorrents {
-		t.Sanitize()
-	}
-
-	filteredTorrents := make([]*storage.Entry, 0)
-	for _, t := range allTorrents {
-		if search != "" {
-			searchIn := strings.ToLower(t.Name + " " + t.InfoHash)
-			if !strings.Contains(searchIn, search) {
-				continue
-			}
-		}
-
-		if category != "" && t.Category != category {
-			continue
-		}
-
-		if state != "" && t.State != storage.TorrentState(state) {
-			continue
-		}
-
-		filteredTorrents = append(filteredTorrents, t)
-	}
-
 	sortQueuedTorrents(filteredTorrents, sortBy, sortOrder)
 
 	total := len(filteredTorrents)
@@ -159,24 +150,18 @@ func (s *Server) handleGetTorrents(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 
 	var paginatedTorrents []*storage.Entry
-	if offset < total {
+	if page <= totalPages {
 		end := min(offset+limit, total)
 		paginatedTorrents = filteredTorrents[offset:end]
 	} else {
 		paginatedTorrents = []*storage.Entry{}
 	}
 
-	categorySet := make(map[string]bool)
-	for _, t := range allTorrents {
-		if t.Category != "" {
-			categorySet[t.Category] = true
-		}
-	}
-
 	categories := make([]string, 0, len(categorySet))
 	for c := range categorySet {
 		categories = append(categories, c)
 	}
+	sort.Strings(categories)
 
 	utils.JSONResponse(w, map[string]any{
 		"torrents":    paginatedTorrents,
@@ -195,32 +180,30 @@ func sortQueuedTorrents(torrents []*storage.Entry, sortBy, sortOrder string) {
 		return
 	}
 
-	less := func(i, j int) bool {
-		var result bool
+	slices.SortFunc(torrents, func(a, b *storage.Entry) int {
+		var order int
 		switch sortBy {
 		case "name":
-			result = strings.ToLower(torrents[i].Name) < strings.ToLower(torrents[j].Name)
+			order = cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
 		case "size":
-			result = torrents[i].Size < torrents[j].Size
-		case "added_on":
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = cmp.Compare(a.Size, b.Size)
 		case "progress":
-			result = torrents[i].Progress < torrents[j].Progress
+			order = cmp.Compare(a.Progress, b.Progress)
 		case "category":
-			result = strings.ToLower(torrents[i].Category) < strings.ToLower(torrents[j].Category)
+			order = cmp.Compare(strings.ToLower(a.Category), strings.ToLower(b.Category))
 		case "state":
-			result = torrents[i].State < torrents[j].State
+			order = cmp.Compare(a.State, b.State)
 		default:
-			result = torrents[i].AddedOn.Before(torrents[j].AddedOn)
+			order = a.AddedOn.Compare(b.AddedOn)
 		}
-
+		if order == 0 {
+			return cmp.Compare(a.InfoHash, b.InfoHash)
+		}
 		if sortOrder == "desc" {
-			return !result
+			return -order
 		}
-		return result
-	}
-
-	sort.Slice(torrents, less)
+		return order
+	})
 }
 
 func (s *Server) handleDeleteTorrent(w http.ResponseWriter, r *http.Request) {

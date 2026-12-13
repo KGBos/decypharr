@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,26 +21,52 @@ var storeNames = []string{"entries", "queue", "items", "repair_state", "repair_r
 // on startup so they don't accumulate dead data.
 var legacyStoreNames = []string{"repair_jobs", "repair_keys"}
 
+type bucket struct {
+	*appendstore.Store
+	scanStart sync.Mutex
+}
+
+// appendstore v0.6.0 builds a shared, sorted key cache under a read lock
+// when ForEach starts. Serialize that snapshot per bucket. It is private
+// by the first callback, so readers can then overlap or start nested scans.
+func (b *bucket) ForEach(fn func(string, []byte) error) error {
+	b.scanStart.Lock()
+	unlock := sync.OnceFunc(b.scanStart.Unlock)
+	defer unlock() // Empty store or error before the first callback.
+	return b.Store.ForEach(func(key string, value []byte) error {
+		unlock()
+		return fn(key, value)
+	})
+}
+
 // Storage handles application persistence using appendstore.
 type Storage struct {
-	entries     *appendstore.Store
-	queue       *appendstore.Store
-	entryItems  *appendstore.Store
-	repairState *appendstore.Store
-	repairRuns  *appendstore.Store
+	entries     *bucket
+	queue       *bucket
+	entryItems  *bucket
+	repairState *bucket
+	repairRuns  *bucket
 	dir         string
 	logger      zerolog.Logger
+
+	// Entry and folder writes span multiple buckets. Serialize writers so
+	// two refresh workers cannot replace the same folder from stale reads.
+	catalogMu sync.Mutex
 
 	healthCountsMu      sync.Mutex
 	healthCounts        map[HealthStatus]int
 	healthCountsBuiltAt time.Time
 }
 
-func createItemStores(baseDir string, baseOptions appendstore.Options) (map[string]*appendstore.Store, error) {
-	items := make(map[string]*appendstore.Store)
+func createItemStores(baseDir string, baseOptions appendstore.Options) (map[string]*bucket, error) {
+	items := make(map[string]*bucket)
 	for _, name := range storeNames {
 		path := filepath.Join(baseDir, name+".db")
-		store, err := appendstore.Open(path, baseOptions)
+		options := baseOptions
+		if name == "entries" {
+			options.IndexedFields = slices.Concat(baseOptions.IndexedFields, []string{attributeName})
+		}
+		store, err := appendstore.Open(path, options)
 		if err != nil {
 			for _, it := range items {
 				_ = it.Close()
@@ -50,7 +77,7 @@ func createItemStores(baseDir string, baseOptions appendstore.Options) (map[stri
 			}
 			return nil, fmt.Errorf("failed to create %s store: %w", name, err)
 		}
-		items[name] = store
+		items[name] = &bucket{Store: store}
 	}
 	return items, nil
 }
@@ -126,7 +153,7 @@ func NewStorage(dbPath string) (*Storage, error) {
 
 func (s *Storage) Close() error {
 	var errs []error
-	stores := []*appendstore.Store{s.entries, s.queue, s.entryItems, s.repairState, s.repairRuns}
+	stores := []*bucket{s.entries, s.queue, s.entryItems, s.repairState, s.repairRuns}
 	for _, store := range stores {
 		if store == nil {
 			continue
@@ -144,7 +171,7 @@ func (s *Storage) Close() error {
 // DiskSize returns the total on-disk size of all stores (O(1), no filesystem walk).
 func (s *Storage) DiskSize() int64 {
 	var size int64
-	for _, store := range []*appendstore.Store{s.entries, s.queue, s.entryItems, s.repairState, s.repairRuns} {
+	for _, store := range []*bucket{s.entries, s.queue, s.entryItems, s.repairState, s.repairRuns} {
 		if store != nil {
 			size += store.DiskSize()
 		}

@@ -24,6 +24,7 @@ func TestTorboxReadFailsFastAndRecovers(t *testing.T) {
 			w.WriteHeader(429)
 			return
 		}
+		w.Header().Set("Content-Range", "bytes 0-3/4")
 		w.WriteHeader(206)
 		_, _ = w.Write([]byte("data"))
 	}))
@@ -69,6 +70,7 @@ func TestReadHonorsFullRetryAfterWithNoInterveningCalls(t *testing.T) {
 			w.WriteHeader(429)
 			return
 		}
+		w.Header().Set("Content-Range", "bytes 0-3/4")
 		w.WriteHeader(206)
 		_, _ = w.Write([]byte("data"))
 	}))
@@ -136,6 +138,7 @@ func TestShortBanIsWaitedOutOnTheReadPath(t *testing.T) {
 			w.WriteHeader(429)
 			return
 		}
+		w.Header().Set("Content-Range", "bytes 0-3/4")
 		w.WriteHeader(206)
 		_, _ = w.Write([]byte("data"))
 	}))

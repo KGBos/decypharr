@@ -5,14 +5,11 @@ import (
 	"net/http"
 )
 
-// maxDrain bounds how much of an unread body is consumed before the connection
-// is given up on. API responses are far smaller than this.
+// maxDrain bounds how much of an unread body the helper consumes before closing it. API responses are far smaller than this.
 const maxDrain = 64 << 10
 
 // DrainAndClose consumes the unread remainder of an API response body so the
-// connection returns to the idle pool, then closes it. net/http only reuses a
-// connection whose body was read to EOF; closing a partially-read body makes it
-// discard the connection instead, which shows up as connection churn under load.
+// connection can return to the idle pool when the body reaches EOF.
 //
 // Only for small responses. Never call it on a download or streaming body — it
 // would read up to maxDrain bytes of payload for nothing.

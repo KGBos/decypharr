@@ -21,10 +21,18 @@ func (s *Storage) GetEntryItems() map[string]struct{} {
 
 // UpdateEntryItem updates an entry item from an entry
 func (s *Storage) UpdateEntryItem(entry *Entry) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
 	return s.updateEntryItem(entry)
 }
 
 func (s *Storage) UpdateItem(item *EntryItem) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	return s.updateItem(item)
+}
+
+func (s *Storage) updateItem(item *EntryItem) error {
 	var oldFingerprint string
 	existing, err := s.GetEntryItem(item.Name)
 	if err != nil && !errors.Is(err, appendstore.ErrKeyNotFound) {
@@ -126,18 +134,14 @@ func (s *Storage) removeFromEntryItem(entry *Entry) error {
 			delete(item.Files, fileName)
 		}
 	}
-	// Another entry can render the same folder, so keep serving its files.
-	var others []string
-	_ = s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
-		if !strings.EqualFold(key, entry.InfoHash) && meta.Attribute(attributeName) == name {
-			others = append(others, key)
+	// Only entries rendered in this folder can supply replacement files.
+	for _, key := range s.entries.KeysBy(attributeName, name) {
+		if strings.EqualFold(key, entry.InfoHash) {
+			continue
 		}
-		return nil
-	})
-	for _, key := range others {
 		other, err := s.Get(key)
 		if err != nil {
-			continue
+			return fmt.Errorf("read sibling %q in folder %q before deletion: %w", key, name, err)
 		}
 		for fileName, file := range other.Files {
 			if _, exists := item.Files[fileName]; !exists {
@@ -155,5 +159,5 @@ func (s *Storage) removeFromEntryItem(entry *Entry) error {
 		return nil
 	}
 	item.Size = item.GetSize()
-	return s.UpdateItem(item)
+	return s.updateItem(item)
 }

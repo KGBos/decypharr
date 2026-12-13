@@ -14,6 +14,13 @@ import (
 
 // AddOrUpdate adds or updates an entry
 func (s *Storage) AddOrUpdate(entry *Entry) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+
+	return s.addOrUpdate(entry)
+}
+
+func (s *Storage) addOrUpdate(entry *Entry) error {
 	entry.UpdatedAt = time.Now()
 
 	if err := s.assignFileIDs(entry); err != nil {
@@ -110,12 +117,7 @@ func (s *Storage) Get(infohash string) (*Entry, error) {
 func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 	var entries []*Entry
 
-	err := s.entries.ForEach(func(key string, value []byte) error {
-		var pb EntryProto
-		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
-		}
-		entry := ProtoToEntry(&pb)
+	err := s.ForEach(func(entry *Entry) error {
 		if filter == nil || filter(entry) {
 			entries = append(entries, entry)
 		}
@@ -128,9 +130,12 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 // ForEach iterates over entries
 func (s *Storage) ForEach(fn func(*Entry) error) error {
 	return s.entries.ForEach(func(key string, value []byte) error {
+		if key == "__migration_status__" {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
+			return fmt.Errorf("decode entry %q: %w", key, err)
 		}
 		return fn(ProtoToEntry(&pb))
 	})
@@ -140,20 +145,8 @@ func (s *Storage) ForEach(fn func(*Entry) error) error {
 func (s *Storage) ForEachBatch(batchSize int, fn func([]*Entry) error) error {
 	batch := make([]*Entry, 0, batchSize)
 
-	// Reuse a single proto message across the scan. proto.Reset zeroes it
-	// between records, so Unmarshal reuses the message's backing storage
-	// instead of allocating a fresh EntryProto (and its nested message/slice
-	// fields) per entry. Safe because ProtoToEntry copies values out into a
-	// fresh Entry (the one aliased field, Tags, is replaced by Reset->nil
-	// before the next Unmarshal, leaving the prior entry's slice untouched).
-	var pb EntryProto
-	err := s.entries.ForEach(func(key string, value []byte) error {
-		proto.Reset(&pb)
-		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
-		}
-		batch = append(batch, ProtoToEntry(&pb))
-
+	err := s.ForEach(func(entry *Entry) error {
+		batch = append(batch, entry)
 		if len(batch) >= batchSize {
 			if err := fn(batch); err != nil {
 				return err
@@ -185,6 +178,9 @@ type EntryMetaInfo struct {
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if key == "__migration_status__" {
+			return nil
+		}
 		return fn(&EntryMetaInfo{
 			InfoHash: key,
 			Name:     meta.Attribute(attributeName),
@@ -242,6 +238,13 @@ func (s *Storage) MigrateMetadata() (int, error) {
 
 // Delete removes an entry.
 func (s *Storage) Delete(infohash string) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+
+	return s.deleteEntry(infohash)
+}
+
+func (s *Storage) deleteEntry(infohash string) error {
 	entry, err := s.Get(infohash)
 	if err != nil {
 		return fmt.Errorf("read entry %q before deletion: %w", infohash, err)
@@ -258,4 +261,53 @@ func (s *Storage) Delete(infohash string) error {
 // Count returns the number of entries
 func (s *Storage) Count() (int, error) {
 	return s.entries.Len(), nil
+}
+
+// MergePlacement applies only the refreshed provider, preserving concurrent
+// changes to other placements and to local metadata.
+func (s *Storage) MergePlacement(provider string, candidate *Entry) (*Entry, error) {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	placement := candidate.Providers[provider]
+	if placement == nil {
+		return nil, fmt.Errorf("missing placement for %q", provider)
+	}
+	current, err := s.Get(candidate.InfoHash)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		current = candidate
+		current.Providers = map[string]*ProviderEntry{provider: placement}
+		current.ActiveProvider = provider
+	} else if err != nil {
+		return nil, err
+	} else {
+		current.Providers[provider] = placement
+		if current.GetActiveProvider() == nil {
+			current.ActiveProvider = provider
+		}
+		if len(current.Files) == 0 {
+			current.Files = candidate.Files
+		}
+	}
+	return current, s.addOrUpdate(current)
+}
+
+// DropPlacement removes only the placement observed by the inventory scan.
+func (s *Storage) DropPlacement(hash, provider, id string) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	current, err := s.Get(hash)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if p := current.Providers[provider]; p == nil || p.ID != id {
+		return nil
+	}
+	current.RemoveProvider(provider, nil)
+	if len(current.Providers) == 0 {
+		return s.deleteEntry(hash)
+	}
+	return s.addOrUpdate(current)
 }

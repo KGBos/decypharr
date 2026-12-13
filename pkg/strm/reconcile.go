@@ -3,6 +3,7 @@ package strm
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/rs/zerolog"
+	"github.com/sirrobot01/appendstore"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -109,8 +111,12 @@ func (s *Reconciler) SyncEntryAsync(entry *storage.Entry) {
 	if !config.Get().Strm.Active() {
 		return
 	}
+	hash := entry.InfoHash
 	go func() {
-		if ok, _ := s.storage.Exists(entry.InfoHash); !ok {
+		s.sweepMu.Lock()
+		defer s.sweepMu.Unlock()
+		entry, err := s.storage.Get(hash)
+		if err != nil || s.ctx.Err() != nil {
 			return
 		}
 		rep := &Report{}
@@ -121,34 +127,25 @@ func (s *Reconciler) SyncEntryAsync(entry *storage.Entry) {
 	}()
 }
 
-// existingTargets finds this entry's already-published .strm files. A library
-// entry with no active files is not enough evidence to remove its exports:
-// metadata can be temporarily incomplete while providers reconcile it.
-func (s *Reconciler) existingTargets(entry *storage.Entry) []strmTarget {
-	var targets []strmTarget
-	_ = filepath.WalkDir(entryDir(config.Get(), entry), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
-			return nil
-		}
-		content, err := readStrm(path)
-		if err != nil {
-			return nil
-		}
-		infohash, _, ok := ParseURL(content)
-		if ok && infohash == entry.InfoHash {
-			targets = append(targets, strmTarget{path: path, content: content})
-		}
-		return nil
-	})
-	return targets
-}
-
 // syncEntry reconciles one entry's folder: (re)write desired .strm files,
 // remove stale ones this entry owns, download missing sidecars. Returns the
 // desired targets so sweeps know which paths are accounted for.
 func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *Report) []strmTarget {
 	if len(entry.GetActiveFiles()) == 0 {
-		return s.existingTargets(entry)
+		return nil
+	}
+	before := len(rep.Errors)
+	targets := s.publishEntry(ctx, entry, rep)
+	if ctx.Err() == nil && len(rep.Errors) == before {
+		s.removeStale(ctx, entry, targets, rep)
+	}
+	return targets
+}
+
+// A full sweep must finish publishing every entry before it removes any files.
+func (s *Reconciler) publishEntry(ctx context.Context, entry *storage.Entry, rep *Report) []strmTarget {
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	// Backfill stable file IDs for entries stored before IDs existed;
@@ -177,7 +174,6 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 		}
 		rep.Written++
 	}
-	s.removeStale(entry, targets, rep)
 	for _, f := range sidecars {
 		if ctx.Err() != nil {
 			break
@@ -191,7 +187,7 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 // entry's infohash but are no longer desired (renamed by a repair, naming
 // config changed). Other entries may share the folder name; their files are
 // left alone.
-func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep *Report) {
+func (s *Reconciler) removeStale(ctx context.Context, entry *storage.Entry, targets []strmTarget, rep *Report) {
 	keep := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
 		keep[t.path] = struct{}{}
@@ -199,6 +195,9 @@ func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep
 	_ = filepath.WalkDir(entryDir(config.Get(), entry), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if _, ok := keep[path]; ok {
 			return nil
@@ -280,18 +279,35 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	}
 
 	owned := make(map[string]struct{})
+	protected := make(map[string]bool)
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		for _, t := range s.syncEntry(ctx, e, rep) {
+		if len(e.GetActiveFiles()) == 0 {
+			protected[e.InfoHash] = true
+			continue
+		}
+		for _, t := range s.publishEntry(ctx, e, rep) {
 			owned[t.path] = struct{}{}
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+	if len(rep.Errors) > 0 {
+		return rep, nil
+	}
 	var stale []string
-	_ = filepath.WalkDir(cfg.Strm.Path, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
+	err = filepath.WalkDir(cfg.Strm.Path, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == cfg.Strm.Path && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return ctx.Err()
 		}
 		if _, ok := owned[path]; ok {
@@ -299,14 +315,20 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		}
 		content, err := readStrm(path)
 		if err != nil {
-			return ctx.Err()
+			return err
 		}
-		if _, _, ok := ParseURL(content); ok {
+		if hash, _, ok := ParseURL(content); ok && !protected[hash] {
 			stale = append(stale, path)
 		}
 		return ctx.Err()
 	})
+	if err != nil {
+		return rep, err
+	}
 	for _, path := range stale {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		if err := os.Remove(path); err != nil {
 			rep.addError(err)
 			continue
@@ -350,30 +372,34 @@ func (s *Reconciler) RemoveEntryAsync(entry *storage.Entry) {
 	if !cfg.Strm.Active() {
 		return
 	}
-	go func() {
-		dir := entryDir(cfg, entry)
-		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
-				return nil
-			}
-			content, err := readStrm(path)
-			if err != nil {
-				return nil
-			}
-			if infohash, _, ok := ParseURL(content); ok && infohash == entry.InfoHash {
-				_ = os.Remove(path)
-			}
+	go s.removeEntry(cfg, entry)
+}
+
+func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
+	s.sweepMu.Lock()
+	defer s.sweepMu.Unlock()
+	// A later import may already own these paths. Only a confirmed absence
+	// authorizes cleanup, including when the old store is shutting down.
+	if _, err := s.storage.Get(entry.InfoHash); !errors.Is(err, appendstore.ErrKeyNotFound) || s.ctx.Err() != nil {
+		return
+	}
+	dir := entryDir(cfg, entry)
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
-		})
-		// Sidecars carry no signature; remove them by name while we still
-		// know the entry's file list.
-		for _, f := range entry.Files {
-			if IsSidecar(f.Name) {
-				_ = os.Remove(filepath.Join(dir, f.Name))
-			}
 		}
-		pruneEmptyDirs(dir, cfg.Strm.Path)
-	}()
+		content, err := readStrm(path)
+		if err != nil {
+			return nil
+		}
+		if infohash, _, ok := ParseURL(content); ok && infohash == entry.InfoHash {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+	// A filename cannot establish ownership of an unsigned sidecar. Leave
+	// shared and user-supplied files intact, even for the last catalog entry.
+	pruneEmptyDirs(dir, cfg.Strm.Path)
 }
 
 // pruneEmptyDirs removes empty directories from dir up to (excluding) root.

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/arr"
@@ -59,6 +60,41 @@ func newNZBTestManager(t *testing.T) *Manager {
 		usenet: usenetClient,
 		queue:  newQueue(store, ""),
 		logger: zerolog.Nop(),
+	}
+}
+
+func TestRestoredDownloadWaitsForUsenet(t *testing.T) {
+	m := newNZBTestManager(t)
+	m.ctx = t.Context()
+	m.processingEntries = xsync.NewMap[string, struct{}]()
+	client := m.usenet
+	m.usenet = nil
+	entry := &storage.Entry{
+		InfoHash: "interrupted", Name: "release", Protocol: config.ProtocolNZB,
+		State: storage.EntryStateDownloading, Status: debridTypes.TorrentStatusDownloading,
+		IsDownloading: true, Progress: 0.5,
+	}
+	if err := m.queue.Add(entry); err != nil {
+		t.Fatal(err)
+	}
+	m.restoreActiveDownloadJobs()
+	m.processQueuedEntries()
+	m.downloadTasks.Wait()
+	saved, err := m.queue.GetTorrent(entry.InfoHash)
+	if err != nil || saved.IsDownloading || saved.State != storage.EntryStateDownloading || saved.Progress != 0.5 {
+		t.Fatalf("interrupted NZB changed while Usenet was unavailable: %#v, %v", saved, err)
+	}
+
+	// A later poll must observe the provider's result after reconfiguration.
+	m.usenet = client
+	if err := client.NZBStorage().AddNZB(&storage.NZB{ID: entry.InfoHash, Status: usenet.NZBStatusFailed}); err != nil {
+		t.Fatal(err)
+	}
+	m.processQueuedEntries()
+	m.downloadTasks.Wait()
+	saved, err = m.queue.GetTorrent(entry.InfoHash)
+	if err != nil || saved.State != storage.EntryStateError || saved.LastError != "nzb processing failed" {
+		t.Fatalf("NZB did not resume polling: %#v, %v", saved, err)
 	}
 }
 

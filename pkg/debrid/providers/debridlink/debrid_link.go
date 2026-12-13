@@ -425,26 +425,19 @@ func (dl *DebridLink) GetDownloadUncached() bool {
 }
 
 func (dl *DebridLink) GetTorrents() ([]*types.Torrent, error) {
-	page := 0
-	perPage := 100
-	torrents := make([]*types.Torrent, 0)
-	var fetchErr error
-	for {
-		t, err := dl.getTorrents(page, perPage)
+	var torrents []*types.Torrent
+	seen := make(map[string]bool)
+	for page := 0; ; page++ {
+		rows, completed, err := dl.getTorrents(page, 100, seen)
 		if err != nil {
-			fetchErr = err
-			break
+			return torrents, err
 		}
-		if len(t) == 0 {
-			break
+		// A page of unfinished transfers is still a page.
+		if rows == 0 {
+			return torrents, nil
 		}
-		torrents = append(torrents, t...)
-		page++
+		torrents = append(torrents, completed...)
 	}
-	if fetchErr != nil {
-		return torrents, fetchErr
-	}
-	return torrents, nil
 }
 
 func (dl *DebridLink) fetchDownloadLinks(account *account.Account) ([]types.DownloadLink, error) {
@@ -525,7 +518,7 @@ func (dl *DebridLink) RefreshDownloadLinks() error {
 	return dl.accountsManager.RefreshLinks(dl.fetchDownloadLinks)
 }
 
-func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
+func (dl *DebridLink) getTorrents(page, perPage int, seen map[string]bool) (int, []*types.Torrent, error) {
 	torrents := make([]*types.Torrent, 0)
 	var res torrentInfo
 
@@ -536,23 +529,26 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 
 	resp, err := dl.doGet("/seedbox/list", params, &res)
 	if err != nil {
-		return torrents, err
+		return 0, nil, err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
+		return 0, nil, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
 
 	if !res.Success || res.Value == nil {
-		return nil, fmt.Errorf("error getting torrents")
+		return 0, nil, fmt.Errorf("error getting torrents")
 	}
 
 	data := *res.Value
 
-	if len(data) == 0 {
-		return torrents, nil
-	}
 	for _, t := range data {
+		if t.ID != "" {
+			if seen[t.ID] {
+				return 0, nil, fmt.Errorf("debridlink inventory repeated a transfer on page %d", page)
+			}
+			seen[t.ID] = true
+		}
 		if t.Status != 100 {
 			continue
 		}
@@ -598,7 +594,7 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 		torrents = append(torrents, torrent)
 	}
 
-	return torrents, nil
+	return len(data), torrents, nil
 }
 
 func (dl *DebridLink) CheckFile(ctx context.Context, _, link string) error {

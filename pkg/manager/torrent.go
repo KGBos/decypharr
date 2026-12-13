@@ -2,6 +2,8 @@ package manager
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,14 +37,10 @@ func (m *Manager) syncTorrents(ctx context.Context) {
 
 // Refresh configuration constants
 const (
-	refreshBatchSize       = 500
-	refreshWriteBatchSize  = 50
-	refreshFlushInterval   = 3 * time.Second
-	refreshMaxWorkers      = 50 // Capped to avoid overwhelming debrid APIs
-	refreshMinWorkers      = 5
-	refreshDeleteWorkers   = 10
-	refreshWorkChanBuffer  = 100
-	refreshBatchChanBuffer = 50
+	refreshBatchSize      = 500
+	refreshMaxWorkers     = 50 // Capped to avoid overwhelming debrid APIs
+	refreshMinWorkers     = 5
+	refreshWorkChanBuffer = 100
 )
 
 // refreshTorrents refreshes torrents from a specific debrid service.
@@ -63,91 +61,75 @@ func (m *Manager) refreshTorrents(ctx context.Context, provider string, debridCl
 }
 
 // doRefreshTorrents performs the actual refresh logic
-func (m *Manager) doRefreshTorrents(_ context.Context, provider string, debridClient debrid.Client) error {
-	remote, err := debridClient.GetTorrents()
-	if err != nil {
-		m.logger.Error().Err(err).Str("debrid", provider).Msg("Failed to get remote")
+func (m *Manager) doRefreshTorrents(ctx context.Context, provider string, debridClient debrid.Client) error {
+	remote, listErr := debridClient.GetTorrents()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-
 	if len(remote) == 0 {
-		m.logger.Debug().Str("debrid", provider).Msg("No remote found")
-		return nil
+		return listErr
 	}
 
-	// Build map of current remote by infohash
+	// A capped listing can omit healthy placements. Keep both sole and
+	// secondary placements until a complete refresh confirms their removal.
+	cfg := debridClient.Config()
+	capped := cfg.Provider == "realdebrid" && cfg.Limit > 0 && len(remote) >= cfg.Limit
 	remoteTorrentsByHash := make(map[string]*types.Torrent, len(remote))
 	for _, t := range remote {
-		old, exists := remoteTorrentsByHash[t.InfoHash]
-		if !exists {
-			remoteTorrentsByHash[t.InfoHash] = t
+		if t == nil || t.InfoHash == "" {
+			return fmt.Errorf("invalid torrent in %s listing: missing infohash", provider)
 		}
-		if exists && t.Added.After(old.Added) {
+		old, exists := remoteTorrentsByHash[t.InfoHash]
+		if !exists || t.Added.After(old.Added) {
 			remoteTorrentsByHash[t.InfoHash] = t
 		}
 	}
 
 	// Detect changes by streaming through cached entries
-	newTorrents, torrentsToUpdate, torrentsToDelete, err := m.detectTorrentChanges(provider, remoteTorrentsByHash)
+	newTorrents, removals, err := m.detectTorrentChanges(provider, remoteTorrentsByHash, listErr == nil && !capped)
 	if err != nil {
+		return errors.Join(listErr, err)
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// Handle deletions
-	m.handleTorrentDeletions(torrentsToDelete)
-
-	// Batch update torrents with changed placements (run concurrently)
-	var updateWg sync.WaitGroup
-	if len(torrentsToUpdate) > 0 {
-		updateWg.Add(1)
-		go func(torrents []*storage.Entry) {
-			defer updateWg.Done()
-			if err := m.storage.BatchAddOrUpdate(torrents); err != nil {
-				m.logger.Error().Err(err).Msg("Failed to batch update remote")
-			}
-		}(torrentsToUpdate)
-	}
-
-	// Process new torrents
-	if len(newTorrents) > 0 {
-		if err := m.processNewTorrents(provider, newTorrents); err != nil {
-			m.logger.Error().Err(err).Str("debrid", provider).Msg("Failed to process new torrents")
+	for hash, id := range removals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := m.storage.DropPlacement(hash, provider, id); err != nil {
+			return errors.Join(listErr, err)
 		}
 	}
-
-	// Wait for concurrent update to finish
-	updateWg.Wait()
-
-	return nil
+	if len(newTorrents) == 0 {
+		return listErr
+	}
+	return errors.Join(listErr, m.processNewTorrents(provider, newTorrents))
 }
 
 // detectTorrentChanges streams through cached entries and detects what changed
-func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map[string]*types.Torrent) (
+func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map[string]*types.Torrent, allowPrune bool) (
 	newTorrents []*types.Torrent,
-	torrentsToUpdate []*storage.Entry,
-	torrentsToDelete []string,
+	removals map[string]string,
 	err error,
 ) {
 	newTorrents = make([]*types.Torrent, 0, 100)
-	torrentsToUpdate = make([]*storage.Entry, 0, 100)
-	torrentsToDelete = make([]string, 0, 10)
-	cachedInfoHashes := make(map[string]bool, len(remoteTorrentsByHash))
+	removals = make(map[string]string)
 
 	err = m.storage.ForEachBatch(refreshBatchSize, func(batch []*storage.Entry) error {
 		for _, entry := range batch {
-			cachedInfoHashes[entry.InfoHash] = true
 
 			currentTorrent, onRemote := remoteTorrentsByHash[entry.InfoHash]
+			delete(remoteTorrentsByHash, entry.InfoHash)
 			oldPlacement, placementOnDebrid := entry.Providers[provider]
 
 			if placementOnDebrid {
 				if !onRemote {
-					entry.RemoveProvider(provider, nil)
-					if len(entry.Providers) == 0 {
-						torrentsToDelete = append(torrentsToDelete, entry.InfoHash)
-					} else {
-						torrentsToUpdate = append(torrentsToUpdate, entry)
+					if !allowPrune {
+						continue
 					}
+					removals[entry.InfoHash] = oldPlacement.ID
 				} else if oldPlacement.NeedsUpdate(currentTorrent) {
 					// currentTorrent has changes for this provider - update placement info
 					// But the issue is that currentTorrent may not have all the metadata we need to update the placement (e.g. downloadedAt, files etc)
@@ -164,61 +146,26 @@ func (m *Manager) detectTorrentChanges(provider string, remoteTorrentsByHash map
 
 	if err != nil {
 		m.logger.Error().Err(err).Msg("Failed to stream cached remote")
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 
 	// Check for brand new torrents (not in cache at all)
-	for infohash, t := range remoteTorrentsByHash {
-		if !cachedInfoHashes[infohash] {
-			newTorrents = append(newTorrents, t)
-		}
+	for _, t := range remoteTorrentsByHash {
+		newTorrents = append(newTorrents, t)
 	}
-
-	return newTorrents, torrentsToUpdate, torrentsToDelete, nil
+	return newTorrents, removals, nil
 }
 
-// handleTorrentDeletions processes torrent deletions concurrently
-func (m *Manager) handleTorrentDeletions(torrentsToDelete []string) {
-	if len(torrentsToDelete) == 0 {
-		return
-	}
-
-	var deleteWg sync.WaitGroup
-	deleteChan := make(chan string, len(torrentsToDelete))
-
-	deleteWorkers := min(refreshDeleteWorkers, len(torrentsToDelete))
-	for range deleteWorkers {
-		deleteWg.Go(func() {
-			for infohash := range deleteChan {
-				if err := m.storage.Delete(infohash); err != nil {
-					m.logger.Error().Err(err).Str("infohash", infohash).Msg("Failed to delete torrent")
-				}
-			}
-		})
-	}
-
-	for _, infohash := range torrentsToDelete {
-		deleteChan <- infohash
-	}
-	close(deleteChan)
-	deleteWg.Wait()
-}
-
-// processNewTorrents processes new torrents with worker pool and batch writing
+// processNewTorrents processes new torrents with bounded workers
 func (m *Manager) processNewTorrents(provider string, newTorrents []*types.Torrent) error {
 	workChan := make(chan *types.Torrent, min(refreshWorkChanBuffer, len(newTorrents)))
-	batchChan := make(chan *storage.Entry, refreshBatchChanBuffer)
+
 	errChan := make(chan error, 1) // Buffer for first error
 
 	var processWg sync.WaitGroup
-	var batchWg sync.WaitGroup
+
 	var processed atomic.Int64
 	totalTorrents := len(newTorrents)
-
-	// Batch writer goroutine
-	batchWg.Go(func() {
-		m.runBatchWriter(batchChan, errChan)
-	})
 
 	// Scale workers based on torrent count, but cap to avoid overwhelming APIs
 	workers := min(refreshMaxWorkers, max(refreshMinWorkers, len(newTorrents)/10))
@@ -226,10 +173,16 @@ func (m *Manager) processNewTorrents(provider string, newTorrents []*types.Torre
 	for range workers {
 		processWg.Go(func() {
 			for t := range workChan {
-				if mt, err := m.processSyncTorrent(t); err != nil {
-					m.logger.Error().Err(err).Str("debrid", provider).Msgf("Failed to process torrent %s", t.Id)
-				} else if mt != nil {
-					batchChan <- mt
+				mt, err := m.processSyncTorrent(t)
+				if err == nil && mt != nil {
+					_, err = m.storage.MergePlacement(provider, mt)
+				}
+				if err != nil {
+					m.logger.Error().Err(err).Str("debrid", provider).Msgf("Failed to sync %s", t.Id)
+					select {
+					case errChan <- err:
+					default:
+					}
 				}
 				count := processed.Add(1)
 				if count%50 == 0 {
@@ -246,10 +199,6 @@ func (m *Manager) processNewTorrents(provider string, newTorrents []*types.Torre
 
 	close(workChan)
 	processWg.Wait()
-	close(batchChan)
-	batchWg.Wait()
-
-	// Check if batch writer encountered an error
 	select {
 	case err := <-errChan:
 		return err
@@ -258,56 +207,11 @@ func (m *Manager) processNewTorrents(provider string, newTorrents []*types.Torre
 	}
 }
 
-// runBatchWriter collects entries and writes them in batches
-func (m *Manager) runBatchWriter(batchChan <-chan *storage.Entry, errChan chan<- error) {
-	batch := make([]*storage.Entry, 0, refreshWriteBatchSize)
-	ticker := time.NewTicker(refreshFlushInterval)
-	defer ticker.Stop()
-
-	var writeErr error
-	flushBatch := func() {
-		if len(batch) == 0 || writeErr != nil {
-			return
-		}
-		if err := m.storage.BatchAddOrUpdate(batch); err != nil {
-			m.logger.Error().Err(err).Msg("Failed to batch write remote")
-			writeErr = err
-			// Send first error to channel (non-blocking)
-			select {
-			case errChan <- err:
-			default:
-			}
-		}
-		// Clear slice
-		for i := range batch {
-			batch[i] = nil
-		}
-		batch = batch[:0]
-	}
-
-	for {
-		select {
-		case t, ok := <-batchChan:
-			if !ok {
-				flushBatch()
-				return
-			}
-			batch = append(batch, t)
-			if len(batch) >= refreshWriteBatchSize {
-				flushBatch()
-			}
-		case <-ticker.C:
-			flushBatch()
-		}
-	}
-}
-
-// processSyncTorrent processes a single torrent and returns it for batched writing
 func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 	// GetReader the debrid client
 	client := m.ProviderClient(t.Debrid)
 	if client == nil {
-		return nil, nil
+		return nil, fmt.Errorf("provider %q unavailable", t.Debrid)
 	}
 
 	// Check if files are complete - only make API call if needed
@@ -330,60 +234,49 @@ func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 		addedOn = time.Now()
 	}
 
-	// Check if we have an existing managed torrent
-	// Note: This is a database read per torrent - could be optimized with batch reads
-	// or an in-memory cache, but storage.GetReader is likely fast (indexed by InfoHash)
-	mt, err := m.storage.Get(t.InfoHash)
-	if err != nil {
-		// Create new managed torrent
-		var magnet *utils.Magnet
-		if t.Magnet == nil || t.Magnet.Link == "" {
-			magnet = utils.ConstructMagnet(t.InfoHash, t.Name)
-		} else {
-			magnet = t.Magnet
-		}
-		size := t.Size
-		if size == 0 {
-			size = t.Bytes
-		}
-		mt = &storage.Entry{
-			Protocol:         config.ProtocolTorrent,
-			InfoHash:         t.InfoHash,
-			Name:             t.Name,
-			OriginalFilename: t.OriginalFilename,
-			Size:             size,
-			Bytes:            size,
-			Magnet:           magnet.Link,
-			ActiveProvider:   t.Debrid,
-			Providers:        make(map[string]*storage.ProviderEntry),
-			Files:            make(map[string]*storage.File),
-			Status:           t.Status,
-			Progress:         t.Progress,
-			Speed:            t.Speed,
-			Seeders:          t.Seeders,
-			IsComplete:       len(t.Files) > 0,
-			Bad:              false,
-			AddedOn:          addedOn,
-			CreatedAt:        addedOn,
-			UpdatedAt:        time.Now(),
+	// Build a provider-only candidate. Storage reads the latest local state
+	// once under its writer lock and keeps any existing file identities.
+	var magnet *utils.Magnet
+	if t.Magnet == nil || t.Magnet.Link == "" {
+		magnet = utils.ConstructMagnet(t.InfoHash, t.Name)
+	} else {
+		magnet = t.Magnet
+	}
+	size := t.Size
+	if size == 0 {
+		size = t.Bytes
+	}
+	mt := &storage.Entry{
+		Protocol:         config.ProtocolTorrent,
+		InfoHash:         t.InfoHash,
+		Name:             t.Name,
+		OriginalFilename: t.OriginalFilename,
+		Size:             size,
+		Bytes:            size,
+		Magnet:           magnet.Link,
+		ActiveProvider:   t.Debrid,
+		Providers:        make(map[string]*storage.ProviderEntry),
+		Files:            make(map[string]*storage.File),
+		Status:           t.Status,
+		Progress:         t.Progress,
+		Speed:            t.Speed,
+		Seeders:          t.Seeders,
+		IsComplete:       len(t.Files) > 0,
+		Bad:              false,
+		AddedOn:          addedOn,
+		CreatedAt:        addedOn,
+		UpdatedAt:        time.Now(),
+	}
+	for _, f := range t.GetFiles() {
+		mt.Files[f.Name] = &storage.File{
+			Name:      f.Name,
+			Size:      f.Size,
+			ByteRange: f.ByteRange,
+			Deleted:   f.Deleted,
+			InfoHash:  t.InfoHash,
+			AddedOn:   addedOn,
 		}
 	}
-
-	// Populate global Files metadata (only if empty)
-	if len(mt.Files) == 0 {
-		for _, f := range t.GetFiles() {
-			mt.Files[f.Name] = &storage.File{
-				Name:      f.Name,
-				Size:      f.Size,
-				ByteRange: f.ByteRange,
-				Deleted:   f.Deleted,
-				InfoHash:  t.InfoHash,
-				AddedOn:   addedOn,
-			}
-		}
-	}
-
-	// AddOrUpdate or update placement
 	placement := mt.AddTorrentProvider(t)
 	placement.Progress = t.Progress
 	if t.Status == types.TorrentStatusDownloaded {
@@ -437,11 +330,8 @@ func (m *Manager) refreshTorrent(infohash string) (*storage.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Store updated entry in storage
 	if entry != nil {
-		if err := m.storage.AddOrUpdate(entry); err != nil {
-			return nil, err
-		}
+		return m.storage.MergePlacement(debridTorrent.Debrid, entry)
 	}
 	return entry, nil
 }

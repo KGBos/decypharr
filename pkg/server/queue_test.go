@@ -1,6 +1,7 @@
 package server
 
 import (
+	"github.com/sirrobot01/decypharr/pkg/storage"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,5 +41,17 @@ func TestQueueReadFailuresReachHTTPClients(t *testing.T) {
 				t.Fatalf("status = %d, want 500: %s", response.Code, response.Body.String())
 			}
 		})
+	}
+}
+
+func TestQueuePageTies(t *testing.T) {
+	for _, field := range []string{"name", "size", "progress", "category", "state", "added_on"} {
+		for _, direction := range []string{"asc", "desc"} {
+			rows := []*storage.Entry{{InfoHash: "b"}, {InfoHash: "a"}, {InfoHash: "c"}}
+			sortQueuedTorrents(rows, field, direction)
+			if rows[0].InfoHash != "a" || rows[1].InfoHash != "b" {
+				t.Errorf("%s %s ties changed order", field, direction)
+			}
+		}
 	}
 }
