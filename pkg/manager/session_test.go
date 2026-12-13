@@ -603,3 +603,25 @@ func (t *scriptedTransport) open(ctx context.Context, pos int64) (io.ReadCloser,
 func (t *scriptedTransport) recover(ctx context.Context, err error, attempt int) error {
 	return t.recoverFn(ctx, err, attempt)
 }
+
+func TestArchiveMemberBoundsAndResume(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Range", "bytes 10-15/16")
+		w.WriteHeader(206)
+		_, _ = io.WriteString(w, "abcdef")
+	}))
+	defer srv.Close()
+	var url atomic.Value
+	url.Store(srv.URL)
+	tr := testTransport(srv.Client(), &url, nil, nil)
+	tr.base, tr.limit = 10, 3
+	s := newTestSession(t, tr, 3)
+	data, err := io.ReadAll(s)
+	if err != nil || string(data) != "abc" {
+		t.Fatal(string(data), err)
+	}
+	if body, err := tr.open(t.Context(), 1); err == nil {
+		body.Close()
+		t.Fatal("accepted wrong resume offset")
+	}
+}

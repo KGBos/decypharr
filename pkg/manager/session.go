@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -162,6 +163,7 @@ func (s *session) Read(p []byte) (int, error) {
 	if s.pos >= s.size {
 		return 0, io.EOF
 	}
+	p = p[:min(int64(len(p)), s.size-s.pos)]
 	s.idleGen++ // invalidate any pending idle firing
 	if s.idle != nil {
 		s.idle.Stop()
@@ -480,6 +482,16 @@ func (t *httpTransport) openInner(ctx context.Context, pos int64) (io.ReadCloser
 	}
 	switch {
 	case resp.StatusCode == http.StatusPartialContent:
+		// A 206 alone does not prove the CDN resumed at the requested byte.
+		unit, value, _ := strings.Cut(resp.Header.Get("Content-Range"), " ")
+		span, _, hasTotal := strings.Cut(value, "/")
+		first, last, _ := strings.Cut(span, "-")
+		start, startErr := strconv.ParseInt(first, 10, 64)
+		end, endErr := strconv.ParseInt(last, 10, 64)
+		if !strings.EqualFold(unit, "bytes") || !hasTotal || startErr != nil || endErr != nil || start != absStart || end < start {
+			resp.Body.Close()
+			return nil, link.NewPermanentError(fmt.Errorf("invalid Content-Range at byte %d", absStart), "invalid_content_range")
+		}
 		return t.watchBody(resp, dl), nil
 	case resp.StatusCode == http.StatusOK && absStart == 0 && t.limit <= 0:
 		return t.watchBody(resp, dl), nil
