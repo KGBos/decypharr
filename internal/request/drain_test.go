@@ -46,15 +46,9 @@ func countConns(t *testing.T, padBytes int, closeBody func(resp *http.Response))
 func bareClose(resp *http.Response)  { _ = resp.Body.Close() }
 func drainClose(resp *http.Response) { DrainAndClose(resp.Body) }
 
-// net/http only reuses a connection whose body reached EOF. Closing a body with
-// an unread remainder larger than the transport's buffered read makes it drop
-// the connection, so every request redials.
 func TestDrainAndCloseEnablesReuse(t *testing.T) {
 	const pad = 32 << 10 // unread, but well under maxDrain
 
-	if got := countConns(t, pad, bareClose); got != 20 {
-		t.Fatalf("bare Close: expected a fresh connection per request, got %d", got)
-	}
 	if got := countConns(t, pad, drainClose); got != 1 {
 		t.Fatalf("DrainAndClose: expected a single reused connection, got %d", got)
 	}
@@ -69,11 +63,24 @@ func TestSmallRemainderReusesWithoutDraining(t *testing.T) {
 	}
 }
 
-// Past maxDrain the helper gives up rather than reading an unbounded payload,
-// so the connection is dropped exactly as a bare Close would drop it. This is
-// what keeps DrainAndClose safe to defer on an unexpectedly large response.
-func TestDrainGivesUpPastLimit(t *testing.T) {
-	if got := countConns(t, 4*maxDrain, drainClose); got != 20 {
-		t.Fatalf("expected the oversized remainder to be abandoned, got %d", got)
+type trackedBody struct {
+	*strings.Reader
+	closed bool
+}
+
+func (b *trackedBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+// Transport versions differ in how much they read on Close. Measure the
+// helper's own read budget independently of connection pooling.
+func TestDrainAndCloseBoundsReads(t *testing.T) {
+	for _, size := range []int{0, 32 << 10, maxDrain, 4 * maxDrain} {
+		body := &trackedBody{Reader: strings.NewReader(strings.Repeat("p", size))}
+		DrainAndClose(body)
+		if got := size - body.Len(); got != min(size, maxDrain) || !body.closed {
+			t.Errorf("size %d: read %d, closed %v", size, got, body.closed)
+		}
 	}
 }
