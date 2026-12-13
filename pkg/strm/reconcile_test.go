@@ -309,3 +309,21 @@ func TestStrmTargetsDifferBeyondCase(t *testing.T) {
 		t.Fatalf("targets = %+v, want one per video", targets)
 	}
 }
+
+func TestFailedReplacementKeepsPublishedExport(t *testing.T) {
+	r := newTestReconciler(t)
+	e := addStrmTestEntry(t, r, "abc", "movie", "new.mkv")
+	target, _ := r.desired(e)
+	old := filepath.Join(filepath.Dir(target[0].path), "old.strm")
+	mustWrite(t, old, target[0].content)
+	if err := os.Mkdir(target[0].path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := r.Sweep(t.Context())
+	if err != nil || len(rep.Errors) == 0 || rep.Deleted != 0 {
+		t.Fatal(rep, err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatal(err)
+	}
+}

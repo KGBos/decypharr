@@ -113,12 +113,7 @@ func (s *Storage) Get(infohash string) (*Entry, error) {
 func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 	var entries []*Entry
 
-	err := s.entries.ForEach(func(key string, value []byte) error {
-		var pb EntryProto
-		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
-		}
-		entry := ProtoToEntry(&pb)
+	err := s.ForEach(func(entry *Entry) error {
 		if filter == nil || filter(entry) {
 			entries = append(entries, entry)
 		}
@@ -131,9 +126,12 @@ func (s *Storage) List(filter func(*Entry) bool) ([]*Entry, error) {
 // ForEach iterates over entries
 func (s *Storage) ForEach(fn func(*Entry) error) error {
 	return s.entries.ForEach(func(key string, value []byte) error {
+		if key == "__migration_status__" {
+			return nil
+		}
 		var pb EntryProto
 		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
+			return fmt.Errorf("decode entry %q: %w", key, err)
 		}
 		return fn(ProtoToEntry(&pb))
 	})
@@ -143,20 +141,8 @@ func (s *Storage) ForEach(fn func(*Entry) error) error {
 func (s *Storage) ForEachBatch(batchSize int, fn func([]*Entry) error) error {
 	batch := make([]*Entry, 0, batchSize)
 
-	// Reuse a single proto message across the scan. proto.Reset zeroes it
-	// between records, so Unmarshal reuses the message's backing storage
-	// instead of allocating a fresh EntryProto (and its nested message/slice
-	// fields) per entry. Safe because ProtoToEntry copies values out into a
-	// fresh Entry (the one aliased field, Tags, is replaced by Reset->nil
-	// before the next Unmarshal, leaving the prior entry's slice untouched).
-	var pb EntryProto
-	err := s.entries.ForEach(func(key string, value []byte) error {
-		proto.Reset(&pb)
-		if err := proto.Unmarshal(value, &pb); err != nil {
-			return nil
-		}
-		batch = append(batch, ProtoToEntry(&pb))
-
+	err := s.ForEach(func(entry *Entry) error {
+		batch = append(batch, entry)
 		if len(batch) >= batchSize {
 			if err := fn(batch); err != nil {
 				return err
@@ -188,6 +174,9 @@ type EntryMetaInfo struct {
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
+		if key == "__migration_status__" {
+			return nil
+		}
 		return fn(&EntryMetaInfo{
 			InfoHash: key,
 			Name:     meta.Attribute(attributeName),

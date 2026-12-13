@@ -110,6 +110,8 @@ func (s *Reconciler) SyncEntryAsync(entry *storage.Entry) {
 		return
 	}
 	go func() {
+		s.sweepMu.Lock()
+		defer s.sweepMu.Unlock()
 		if ok, _ := s.storage.Exists(entry.InfoHash); !ok {
 			return
 		}
@@ -164,6 +166,7 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 	}
 
 	rep.Entries++
+	before := len(rep.Errors)
 	targets, sidecars := s.desired(entry)
 	for _, t := range targets {
 		current, err := readStrm(t.path)
@@ -177,7 +180,9 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 		}
 		rep.Written++
 	}
-	s.removeStale(entry, targets, rep)
+	if ctx.Err() == nil && len(rep.Errors) == before {
+		s.removeStale(ctx, entry, targets, rep)
+	}
 	for _, f := range sidecars {
 		if ctx.Err() != nil {
 			break
@@ -191,7 +196,7 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 // entry's infohash but are no longer desired (renamed by a repair, naming
 // config changed). Other entries may share the folder name; their files are
 // left alone.
-func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep *Report) {
+func (s *Reconciler) removeStale(ctx context.Context, entry *storage.Entry, targets []strmTarget, rep *Report) {
 	keep := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
 		keep[t.path] = struct{}{}
@@ -199,6 +204,9 @@ func (s *Reconciler) removeStale(entry *storage.Entry, targets []strmTarget, rep
 	_ = filepath.WalkDir(entryDir(config.Get(), entry), func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if _, ok := keep[path]; ok {
 			return nil
@@ -289,9 +297,21 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return rep, err
+	}
+	if len(rep.Errors) > 0 {
+		return rep, nil
+	}
 	var stale []string
-	_ = filepath.WalkDir(cfg.Strm.Path, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
+	err = filepath.WalkDir(cfg.Strm.Path, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == cfg.Strm.Path && os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
 			return ctx.Err()
 		}
 		if _, ok := owned[path]; ok {
@@ -306,7 +326,13 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		}
 		return ctx.Err()
 	})
+	if err != nil {
+		return rep, err
+	}
 	for _, path := range stale {
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
 		if err := os.Remove(path); err != nil {
 			rep.addError(err)
 			continue

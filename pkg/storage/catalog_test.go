@@ -130,3 +130,23 @@ func TestDeletePreservesFolderWhenSiblingUnreadable(t *testing.T) {
 		t.Fatalf("folder changed after failed delete: %v, %v", item, err)
 	}
 }
+
+func TestIncompleteCatalogScan(t *testing.T) {
+	s := openTestStorage(t, t.TempDir())
+	if err := s.SaveMigrationStatus(&SystemMigrationStatus{}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := s.List(nil); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
+	}
+	if err := s.entries.Put("broken", []byte{255}, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.List(nil)
+	if err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatal(err)
+	}
+	if err := s.ForEachBatch(1, func([]*Entry) error { return nil }); err == nil {
+		t.Fatal("partial batch accepted")
+	}
+}
