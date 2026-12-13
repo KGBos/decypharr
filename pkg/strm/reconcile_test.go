@@ -312,7 +312,11 @@ func TestStrmTargetsDifferBeyondCase(t *testing.T) {
 
 func TestFailedReplacementKeepsPublishedExport(t *testing.T) {
 	r := newTestReconciler(t)
-	e := addStrmTestEntry(t, r, "abc", "movie", "new.mkv")
+	first := addStrmTestEntry(t, r, strings.Repeat("1", 40), "first", "first.mkv")
+	firstTargets, _ := r.desired(first)
+	previous := filepath.Join(filepath.Dir(firstTargets[0].path), "previous.strm")
+	mustWrite(t, previous, firstTargets[0].content)
+	e := addStrmTestEntry(t, r, strings.Repeat("2", 40), "movie", "new.mkv")
 	target, _ := r.desired(e)
 	old := filepath.Join(filepath.Dir(target[0].path), "old.strm")
 	mustWrite(t, old, target[0].content)
@@ -324,6 +328,20 @@ func TestFailedReplacementKeepsPublishedExport(t *testing.T) {
 		t.Fatal(rep, err)
 	}
 	if _, err := os.Stat(old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelledSweepDoesNotPruneOrphan(t *testing.T) {
+	r := newTestReconciler(t)
+	orphan := filepath.Join(config.Get().Strm.Path, "gone.strm")
+	mustWrite(t, orphan, FileURL("http://example.test", "secret", strings.Repeat("a", 40), "0123456789abcdef", "gone.mkv"))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := r.Sweep(ctx); err != context.Canceled {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(orphan); err != nil {
 		t.Fatal(err)
 	}
 }

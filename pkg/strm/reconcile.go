@@ -109,10 +109,12 @@ func (s *Reconciler) SyncEntryAsync(entry *storage.Entry) {
 	if !config.Get().Strm.Active() {
 		return
 	}
+	hash := entry.InfoHash
 	go func() {
 		s.sweepMu.Lock()
 		defer s.sweepMu.Unlock()
-		if ok, _ := s.storage.Exists(entry.InfoHash); !ok {
+		entry, err := s.storage.Get(hash)
+		if err != nil || s.ctx.Err() != nil {
 			return
 		}
 		rep := &Report{}
@@ -123,34 +125,25 @@ func (s *Reconciler) SyncEntryAsync(entry *storage.Entry) {
 	}()
 }
 
-// existingTargets finds this entry's already-published .strm files. A library
-// entry with no active files is not enough evidence to remove its exports:
-// metadata can be temporarily incomplete while providers reconcile it.
-func (s *Reconciler) existingTargets(entry *storage.Entry) []strmTarget {
-	var targets []strmTarget
-	_ = filepath.WalkDir(entryDir(config.Get(), entry), func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".strm") {
-			return nil
-		}
-		content, err := readStrm(path)
-		if err != nil {
-			return nil
-		}
-		infohash, _, ok := ParseURL(content)
-		if ok && infohash == entry.InfoHash {
-			targets = append(targets, strmTarget{path: path, content: content})
-		}
-		return nil
-	})
-	return targets
-}
-
 // syncEntry reconciles one entry's folder: (re)write desired .strm files,
 // remove stale ones this entry owns, download missing sidecars. Returns the
 // desired targets so sweeps know which paths are accounted for.
 func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *Report) []strmTarget {
 	if len(entry.GetActiveFiles()) == 0 {
-		return s.existingTargets(entry)
+		return nil
+	}
+	before := len(rep.Errors)
+	targets := s.publishEntry(ctx, entry, rep)
+	if ctx.Err() == nil && len(rep.Errors) == before {
+		s.removeStale(ctx, entry, targets, rep)
+	}
+	return targets
+}
+
+// A full sweep must finish publishing every entry before it removes any files.
+func (s *Reconciler) publishEntry(ctx context.Context, entry *storage.Entry, rep *Report) []strmTarget {
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	// Backfill stable file IDs for entries stored before IDs existed;
@@ -166,7 +159,6 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 	}
 
 	rep.Entries++
-	before := len(rep.Errors)
 	targets, sidecars := s.desired(entry)
 	for _, t := range targets {
 		current, err := readStrm(t.path)
@@ -179,9 +171,6 @@ func (s *Reconciler) syncEntry(ctx context.Context, entry *storage.Entry, rep *R
 			continue
 		}
 		rep.Written++
-	}
-	if ctx.Err() == nil && len(rep.Errors) == before {
-		s.removeStale(ctx, entry, targets, rep)
 	}
 	for _, f := range sidecars {
 		if ctx.Err() != nil {
@@ -288,11 +277,16 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 	}
 
 	owned := make(map[string]struct{})
+	protected := make(map[string]bool)
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			return rep, err
 		}
-		for _, t := range s.syncEntry(ctx, e, rep) {
+		if len(e.GetActiveFiles()) == 0 {
+			protected[e.InfoHash] = true
+			continue
+		}
+		for _, t := range s.publishEntry(ctx, e, rep) {
 			owned[t.path] = struct{}{}
 		}
 	}
@@ -319,9 +313,9 @@ func (s *Reconciler) Sweep(ctx context.Context) (*Report, error) {
 		}
 		content, err := readStrm(path)
 		if err != nil {
-			return ctx.Err()
+			return err
 		}
-		if _, _, ok := ParseURL(content); ok {
+		if hash, _, ok := ParseURL(content); ok && !protected[hash] {
 			stale = append(stale, path)
 		}
 		return ctx.Err()
