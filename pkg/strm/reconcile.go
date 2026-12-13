@@ -397,13 +397,8 @@ func (s *Reconciler) removeEntry(cfg *config.Config, entry *storage.Entry) {
 		}
 		return nil
 	})
-	// Sidecars carry no signature; remove them by name while we still
-	// know the entry's file list.
-	for _, f := range entry.Files {
-		if IsSidecar(f.Name) {
-			_ = os.Remove(filepath.Join(dir, f.Name))
-		}
-	}
+	// A filename cannot establish ownership of an unsigned sidecar. Leave
+	// shared and user-supplied files intact, even for the last catalog entry.
 	pruneEmptyDirs(dir, cfg.Strm.Path)
 }
 

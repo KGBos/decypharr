@@ -362,3 +362,25 @@ func TestDelayedRemovalPreservesReimport(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestRemovalPreservesUnsignedSidecars(t *testing.T) {
+	for _, mode := range []string{"manual", "shared"} {
+		t.Run(mode, func(t *testing.T) {
+			r := newTestReconciler(t)
+			cfg := config.Get()
+			old := addStrmTestEntry(t, r, strings.Repeat("a", 40), "Film", "Film.mkv", "Film.srt")
+			if mode == "shared" {
+				addStrmTestEntry(t, r, strings.Repeat("b", 40), "Film", "Film.srt")
+			}
+			path := filepath.Join(cfg.Strm.Path, "Film", "Film.srt")
+			mustWrite(t, path, "keep this subtitle")
+			if err := r.storage.Delete(old.InfoHash); err != nil {
+				t.Fatal(err)
+			}
+			r.removeEntry(cfg, old)
+			if got := mustRead(t, path); got != "keep this subtitle" {
+				t.Fatal(got)
+			}
+		})
+	}
+}
