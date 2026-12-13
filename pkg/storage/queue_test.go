@@ -2,7 +2,6 @@ package storage
 
 import (
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,12 +11,9 @@ import (
 func TestQueueOperationsReportCorruptRecords(t *testing.T) {
 	for _, operation := range []string{"filter", "delete", "update"} {
 		t.Run(operation, func(t *testing.T) {
-			queue, err := appendstore.Open(filepath.Join(t.TempDir(), "queue.db"), appendstore.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = queue.Close() })
-			s := &Storage{queue: queue}
+			s := openTestStorage(t, t.TempDir())
+			queue := s.queue
+			var err error
 			if err := s.AddQueue(&Entry{InfoHash: "valid", Name: "before"}); err != nil {
 				t.Fatal(err)
 			}
@@ -50,12 +46,9 @@ func TestQueueOperationsReportCorruptRecords(t *testing.T) {
 func TestQueueOperationsReportClosedStore(t *testing.T) {
 	for _, operation := range []string{"filter", "delete", "update", "delete write", "update write"} {
 		t.Run(operation, func(t *testing.T) {
-			queue, err := appendstore.Open(filepath.Join(t.TempDir(), "queue.db"), appendstore.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = queue.Close() })
-			s := &Storage{queue: queue}
+			s := openTestStorage(t, t.TempDir())
+			queue := s.queue
+			var err error
 			if err := s.AddQueue(&Entry{InfoHash: "entry"}); err != nil {
 				t.Fatal(err)
 			}
@@ -89,19 +82,14 @@ func TestQueueOperationsReportClosedStore(t *testing.T) {
 }
 
 func TestQueueCleanupFailureRetainsEntry(t *testing.T) {
-	queue, err := appendstore.Open(filepath.Join(t.TempDir(), "queue.db"), appendstore.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = queue.Close() })
-	s := &Storage{queue: queue}
+	s := openTestStorage(t, t.TempDir())
 	for _, hash := range []string{"keep", "delete"} {
 		if err := s.AddQueue(&Entry{InfoHash: hash}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cleanupErr := errors.New("cleanup failed")
-	err = s.DeleteWhereQueued(nil, func(entry *Entry) error {
+	err := s.DeleteWhereQueued(nil, func(entry *Entry) error {
 		if entry.InfoHash == "keep" {
 			return cleanupErr
 		}
