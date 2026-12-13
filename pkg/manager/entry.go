@@ -7,7 +7,7 @@ import (
 	"time"
 
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
-	"github.com/sirrobot01/decypharr/pkg/manager/virtualfolders"
+
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/version"
 )
@@ -217,117 +217,16 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 		modTime: time.Now(),
 		isDir:   true,
 	}
+	var matches func(*storage.EntryMetaInfo) bool
+	currentDir.kind = EntryKindSystem
 	switch group {
 	case EntryAllFolder:
-		currentDir.kind = EntryKindSystem
-		// This returns all entries - using metadata-only iteration (no disk reads)
-		var infos []FileInfo
-		seen := make(map[string]struct{})
-		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if _, ok := seen[meta.Name]; ok {
-				return nil
-			}
-			seen[meta.Name] = struct{}{}
-			infos = append(infos, FileInfo{
-				infohash:     meta.InfoHash,
-				name:         meta.Name,
-				size:         meta.Size,
-				modTime:      meta.AddedOn,
-				isDir:        true,
-				activeDebrid: meta.Provider,
-				canDelete:    true,
-				kind:         EntryKindEntry,
-			})
-			return nil
-		})
-		if err != nil {
-			return nil, nil
-		}
-		return currentDir, infos
 	case EntryTorrentFolder:
-		currentDir.kind = EntryKindSystem
-		// This returns all torrents - using metadata-only iteration
-		var infos []FileInfo
-		seen := make(map[string]struct{})
-		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if meta.Protocol == "torrent" {
-				if _, ok := seen[meta.Name]; ok {
-					return nil
-				}
-				seen[meta.Name] = struct{}{}
-				infos = append(infos, FileInfo{
-					infohash:     meta.InfoHash,
-					name:         meta.Name,
-					size:         meta.Size,
-					modTime:      meta.AddedOn,
-					isDir:        true,
-					activeDebrid: meta.Provider,
-					canDelete:    true,
-					kind:         EntryKindEntry,
-				})
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, nil
-		}
-		return currentDir, infos
+		matches = func(meta *storage.EntryMetaInfo) bool { return meta.Protocol == "torrent" }
 	case EntryNZBFolder:
-		currentDir.kind = EntryKindSystem
-		// This returns all nzbs - using metadata-only iteration
-		var infos []FileInfo
-		seen := make(map[string]struct{})
-		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if meta.Protocol == "nzb" {
-				if _, ok := seen[meta.Name]; ok {
-					return nil
-				}
-				seen[meta.Name] = struct{}{}
-				infos = append(infos, FileInfo{
-					infohash:     meta.InfoHash,
-					name:         meta.Name,
-					size:         meta.Size,
-					modTime:      meta.AddedOn,
-					isDir:        true,
-					activeDebrid: meta.Provider,
-					canDelete:    true,
-					kind:         EntryKindEntry,
-				})
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, nil
-		}
-		return currentDir, infos
+		matches = func(meta *storage.EntryMetaInfo) bool { return meta.Protocol == "nzb" }
 	case EntryBadFolder:
-		currentDir.kind = EntryKindSystem
-		// Filter for bad entries - using metadata-only iteration
-		var infos []FileInfo
-		seen := make(map[string]struct{})
-		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if meta.Bad {
-				if _, ok := seen[meta.Name]; ok {
-					return nil
-				}
-				seen[meta.Name] = struct{}{}
-				infos = append(infos, FileInfo{
-					infohash:     meta.InfoHash,
-					name:         meta.Name,
-					size:         meta.Size,
-					modTime:      meta.AddedOn,
-					isDir:        true,
-					activeDebrid: meta.Provider,
-					canDelete:    true,
-					kind:         EntryKindEntry,
-				})
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, nil
-		}
-		return currentDir, infos
+		matches = func(meta *storage.EntryMetaInfo) bool { return meta.Bad }
 	case "version.txt":
 		currentDir.kind = EntryKindFile
 		currentDir.content = []byte(version.GetInfo().String() + "\n")
@@ -335,42 +234,34 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 		currentDir.isDir = false
 		return currentDir, nil
 	default:
-		// Per-provider folder if the name matches a configured client
 		if _, ok := m.clients.Load(group); ok {
 			currentDir.kind = EntryKindProvider
-			var infos []FileInfo
-			seen := make(map[string]struct{})
-			err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-				if meta.Provider == group {
-					if _, ok := seen[meta.Name]; ok {
-						return nil
-					}
-					seen[meta.Name] = struct{}{}
-					infos = append(infos, FileInfo{
-						infohash:     meta.InfoHash,
-						name:         meta.Name,
-						size:         meta.Size,
-						modTime:      meta.AddedOn,
-						isDir:        true,
-						activeDebrid: meta.Provider,
-						canDelete:    true,
-						kind:         EntryKindEntry,
-					})
-				}
-				return nil
-			})
-			if err != nil {
+			matches = func(meta *storage.EntryMetaInfo) bool { return meta.Provider == group }
+		} else {
+			folders := m.virtualFoldersSnapshot()
+			if !folders.Has(group) {
 				return nil, nil
 			}
-			return currentDir, infos
+			currentDir.kind = EntryKindVirtual
+			matches = func(meta *storage.EntryMetaInfo) bool {
+				return folders.Matches(group, meta, m.virtualFolderFileNames(meta))
+			}
 		}
-		virtualFolders := m.virtualFoldersSnapshot()
-		if !virtualFolders.Has(group) {
-			return nil, nil
-		}
-		currentDir.kind = EntryKindVirtual
-		return currentDir, m.getVirtualFolderChildren(virtualFolders, group)
 	}
+	seen := make(map[string]bool)
+	var infos []FileInfo
+	err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
+		if seen[meta.Name] || (matches != nil && !matches(meta)) {
+			return nil
+		}
+		seen[meta.Name] = true
+		infos = append(infos, FileInfo{infohash: meta.InfoHash, name: meta.Name, size: meta.Size, modTime: meta.AddedOn, isDir: true, activeDebrid: meta.Provider, canDelete: true, kind: EntryKindEntry})
+		return nil
+	})
+	if err != nil {
+		return nil, nil
+	}
+	return currentDir, infos
 }
 
 func (m *Manager) getTorrentChildren(name string) (*FileInfo, []FileInfo) {
@@ -384,6 +275,9 @@ func (m *Manager) getTorrentChildren(name string) (*FileInfo, []FileInfo) {
 	infos := make([]FileInfo, 0, len(entry.Files))
 	size := int64(0)
 	for _, file := range entry.Files {
+		if file.Deleted {
+			continue
+		}
 		infos = append(infos, FileInfo{
 			name:      file.Name,
 			size:      file.Size,
@@ -470,6 +364,7 @@ func (m *Manager) RemoveTorrentFile(torrentName, filename string) error {
 		return fmt.Errorf("failed to update entry %s: %w", torrentName, err)
 	}
 
+	m.InvalidateEntryCache()
 	// If the torrent has no more files, delete the entire entry
 	hasFiles := false
 	for _, f := range item.Files {
@@ -483,33 +378,4 @@ func (m *Manager) RemoveTorrentFile(torrentName, filename string) error {
 		return m.DeleteEntry(file.InfoHash, true)
 	}
 	return nil
-}
-
-func (m *Manager) getVirtualFolderChildren(virtualFolders *virtualfolders.Folders, folder string) []FileInfo {
-	// Use metadata-only iteration (no disk reads)
-	var infos []FileInfo
-	seen := make(map[string]struct{})
-	err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-		if virtualFolders.Matches(folder, meta, m.virtualFolderFileNames(meta)) {
-			if _, ok := seen[meta.Name]; ok {
-				return nil
-			}
-			seen[meta.Name] = struct{}{}
-			infos = append(infos, FileInfo{
-				infohash:     meta.InfoHash,
-				name:         meta.Name,
-				size:         meta.Size,
-				modTime:      meta.AddedOn,
-				isDir:        true,
-				activeDebrid: meta.Provider,
-				canDelete:    true,
-				kind:         EntryKindEntry,
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil
-	}
-	return infos
 }
