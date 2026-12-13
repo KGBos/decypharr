@@ -17,6 +17,9 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 	s.catalogMu.Lock()
 	defer s.catalogMu.Unlock()
 
+	return s.addOrUpdate(entry)
+}
+func (s *Storage) addOrUpdate(entry *Entry) error {
 	entry.UpdatedAt = time.Now()
 
 	if err := s.assignFileIDs(entry); err != nil {
@@ -237,6 +240,9 @@ func (s *Storage) Delete(infohash string) error {
 	s.catalogMu.Lock()
 	defer s.catalogMu.Unlock()
 
+	return s.deleteEntry(infohash)
+}
+func (s *Storage) deleteEntry(infohash string) error {
 	entry, err := s.Get(infohash)
 	if err != nil {
 		return fmt.Errorf("read entry %q before deletion: %w", infohash, err)
@@ -253,4 +259,53 @@ func (s *Storage) Delete(infohash string) error {
 // Count returns the number of entries
 func (s *Storage) Count() (int, error) {
 	return s.entries.Len(), nil
+}
+
+// MergePlacement applies only the refreshed provider, preserving concurrent
+// changes to other placements and to local metadata.
+func (s *Storage) MergePlacement(provider string, candidate *Entry) (*Entry, error) {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	placement := candidate.Providers[provider]
+	if placement == nil {
+		return nil, fmt.Errorf("missing placement for %q", provider)
+	}
+	current, err := s.Get(candidate.InfoHash)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		current = candidate
+		current.Providers = map[string]*ProviderEntry{provider: placement}
+		current.ActiveProvider = provider
+	} else if err != nil {
+		return nil, err
+	} else {
+		current.Providers[provider] = placement
+		if current.ActiveProvider == "" {
+			current.ActiveProvider = provider
+		}
+		if len(current.Files) == 0 {
+			current.Files = candidate.Files
+		}
+	}
+	return current, s.addOrUpdate(current)
+}
+
+// DropPlacement removes only the placement observed by the inventory scan.
+func (s *Storage) DropPlacement(hash, provider, id string) error {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	current, err := s.Get(hash)
+	if errors.Is(err, appendstore.ErrKeyNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if p := current.Providers[provider]; p == nil || p.ID != id {
+		return nil
+	}
+	current.RemoveProvider(provider, nil)
+	if len(current.Providers) == 0 {
+		return s.deleteEntry(hash)
+	}
+	return s.addOrUpdate(current)
 }

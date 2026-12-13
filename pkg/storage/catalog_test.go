@@ -150,3 +150,36 @@ func TestIncompleteCatalogScan(t *testing.T) {
 		t.Fatal("partial batch accepted")
 	}
 }
+
+func TestPlacementDeltasPreserveConcurrentChanges(t *testing.T) {
+	s := openTestStorage(t, t.TempDir())
+	var wg sync.WaitGroup
+	for _, provider := range []string{"one", "two"} {
+		wg.Go(func() {
+			e := sharedRelease("hash", "movie")
+			e.Providers = map[string]*ProviderEntry{provider: {Provider: provider, ID: "new"}}
+			if _, err := s.MergePlacement(provider, e); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := s.DropPlacement("hash", "one", "old"); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := s.Get("hash"); err != nil || len(e.Providers) != 2 {
+		t.Fatal(e, err)
+	}
+	if err := s.DropPlacement("hash", "one", "new"); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := s.Get("hash"); err != nil || len(e.Providers) != 1 || e.Providers["two"] == nil {
+		t.Fatal(e, err)
+	}
+	if err := s.entries.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropPlacement("hash", "two", "new"); err == nil {
+		t.Fatal("lost write error")
+	}
+}
