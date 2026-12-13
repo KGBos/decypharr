@@ -5,17 +5,16 @@ import (
 	"fmt"
 	"io"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/nntp"
-	"github.com/sourcegraph/conc/pool"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // segmentResult holds a fetched segment and its index for ordered writing
 type segmentResult struct {
-	index int
-	data  []byte
-	err   error
+	data []byte
+	err  error
 }
 
 // ProgressCallback is called periodically during download with progress info
@@ -36,148 +35,97 @@ func (u *Usenet) Download(ctx context.Context, nzoID, filename string, writer io
 		return fmt.Errorf("file has no segments: %s", file.Name)
 	}
 
-	// Track progress
-	var completedSegments atomic.Int64
-	var downloadedBytes atomic.Int64
-
-	// Channel for segment results - buffered to allow parallel fetching ahead
-	resultChan := make(chan segmentResult, max(u.processingMaxConnections, 1)*2)
-
-	// Map to hold out-of-order segments waiting to be written
-	pendingSegments := make(map[int][]byte)
-	var pendingMu sync.Mutex
-	nextToWrite := 0
-
-	// Error tracking
-	var writeErr error
-	var writeErrMu sync.Mutex
-
-	// Writer goroutine - writes segments in order as they arrive
-	var writerWg sync.WaitGroup
-	writerWg.Go(func() {
-		for result := range resultChan {
-			if result.err != nil {
-				writeErrMu.Lock()
-				if writeErr == nil {
-					writeErr = result.err
-				}
-				writeErrMu.Unlock()
-				continue
-			}
-
-			pendingMu.Lock()
-			pendingSegments[result.index] = result.data
-
-			// Write all consecutive segments starting from nextToWrite
-			for {
-				data, exists := pendingSegments[nextToWrite]
-				if !exists {
-					break
-				}
-				delete(pendingSegments, nextToWrite)
-				pendingMu.Unlock()
-
-				// Write to output
-				n, err := writer.Write(data)
-				if err != nil {
-					writeErrMu.Lock()
-					if writeErr == nil {
-						writeErr = fmt.Errorf("write failed at segment %d: %w", nextToWrite, err)
-					}
-					writeErrMu.Unlock()
-					pendingMu.Lock()
-					break
-				}
-
-				completedSegments.Add(1)
-				downloaded := downloadedBytes.Add(int64(n))
-				nextToWrite++
-
-				// Call progress callback if provided
-				if progressCallback != nil {
-					// Estimate speed (rough: assume ~1s per segment batch)
-					completed := completedSegments.Load()
-					speed := downloaded / max(1, completed) * int64(max(u.processingMaxConnections, 1))
-					progressCallback(downloaded, speed)
-				}
-
-				pendingMu.Lock()
-			}
-			pendingMu.Unlock()
-		}
-	})
-
-	// Fetch segments in parallel
-	p := pool.New().WithContext(ctx).WithMaxGoroutines(max(u.processingMaxConnections, 1))
-
-	for idx, segment := range file.Segments {
-		segIdx := idx
-		seg := segment
-
-		p.Go(func(ctx context.Context) error {
-			// Check for write errors
-			writeErrMu.Lock()
-			if writeErr != nil {
-				writeErrMu.Unlock()
-				return writeErr
-			}
-			writeErrMu.Unlock()
-
-			// Check context
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-
-			// Fetch segment using manager with failover
-			var data []byte
-			err := u.nntp.ExecuteWithFailover(ctx, nntp.WorkloadDownload, func(conn *nntp.Connection) error {
-				d, e := conn.GetDecodedBody(seg.MessageID)
-				data = d
+	if file.Size <= 0 {
+		return fmt.Errorf("invalid file size %d", file.Size)
+	}
+	out := &downloadWriter{dst: writer, progress: progressCallback, start: time.Now(), size: file.Size}
+	if file.IsEncrypted || len(file.EncryptionKey) > 0 {
+		// Use the same block alignment and decryption as playback.
+		err = u.Stream(ctx, nzoID, filename, 0, file.Size-1, out)
+	} else {
+		err = downloadSegments(ctx, file.Segments, u.processingMaxConnections, out, func(ctx context.Context, id string) (data []byte, err error) {
+			err = u.nntp.ExecuteWithFailover(ctx, nntp.WorkloadDownload, func(conn *nntp.Connection) error {
+				var e error
+				data, e = conn.GetDecodedBody(id)
 				return e
 			})
-			if err != nil {
-				resultChan <- segmentResult{index: segIdx, err: fmt.Errorf("segment %d: %w", segIdx, err)}
-				return nil // Don't stop other workers
-			}
-
-			// Handle SegmentDataStart for sliced segments
-			if seg.SegmentDataStart > 0 {
-				if seg.SegmentDataStart >= int64(len(data)) {
-					resultChan <- segmentResult{index: segIdx, err: fmt.Errorf("segment %d: offset exceeds data", segIdx)}
-					return nil
-				}
-				data = data[seg.SegmentDataStart:]
-			}
-
-			// Trim to expected size
-			if int64(len(data)) > seg.Bytes {
-				data = data[:seg.Bytes]
-			}
-
-			resultChan <- segmentResult{index: segIdx, data: data}
-			return nil
+			return data, err
 		})
 	}
-
-	// Wait for all fetches to complete, then close result channel
-	fetchErr := p.Wait()
-	close(resultChan)
-
-	// Wait for writer to finish
-	writerWg.Wait()
-
-	// Check for errors
-	if writeErr != nil {
-		return writeErr
+	if err != nil {
+		return err
 	}
-	if fetchErr != nil {
-		return fetchErr
+	if out.written != file.Size {
+		return fmt.Errorf("downloaded %d of %d: %w", out.written, file.Size, io.ErrUnexpectedEOF)
 	}
+	return ctx.Err()
+}
 
-	u.logger.Info().
-		Str("file", filename).
-		Int64("bytes", downloadedBytes.Load()).
-		Msg("Download complete")
+type downloadWriter struct {
+	dst           io.Writer
+	progress      ProgressCallback
+	start         time.Time
+	written, size int64
+}
 
-	return nil
+func (w *downloadWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.size-w.written {
+		return 0, fmt.Errorf("download exceeds declared size %d", w.size)
+	}
+	n, err := w.dst.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		w.written += int64(n)
+		if w.progress != nil {
+			w.progress(w.written, int64(float64(w.written)/max(time.Since(w.start).Seconds(), 0.001)))
+		}
+	}
+	return n, err
+}
+
+// Advance the fetch window only after the oldest segment reaches the writer.
+// Each slot holds at most one result, even if the first article stalls.
+func downloadSegments(ctx context.Context, segments []storage.NZBSegment, parallel int, out io.Writer, fetch func(context.Context, string) ([]byte, error)) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	slots := make([]chan segmentResult, min(len(segments), max(1, parallel)))
+	launch := func(i int) {
+		ch := slots[i%len(slots)]
+		wg.Go(func() {
+			data, err := fetch(ctx, segments[i].MessageID)
+			ch <- segmentResult{data: data, err: err}
+		})
+	}
+	for i := range slots {
+		slots[i] = make(chan segmentResult, 1)
+		launch(i)
+	}
+	for i, seg := range segments {
+		result := <-slots[i%len(slots)]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if result.err != nil {
+			return fmt.Errorf("segment %d: %w", i, result.err)
+		}
+		off := seg.SegmentDataStart
+		if off < 0 || seg.Bytes <= 0 || off > int64(len(result.data))-seg.Bytes {
+			return fmt.Errorf("invalid or short segment %d: %w", i, io.ErrUnexpectedEOF)
+		}
+		n, err := out.Write(result.data[off : off+seg.Bytes])
+		if err != nil {
+			return fmt.Errorf("write segment %d: %w", i, err)
+		}
+		if int64(n) != seg.Bytes {
+			return io.ErrShortWrite
+		}
+		if next := i + len(slots); next < len(segments) {
+			launch(next)
+		}
+	}
+	return ctx.Err()
 }
