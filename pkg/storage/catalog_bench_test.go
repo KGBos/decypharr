@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"google.golang.org/protobuf/proto"
 )
 
 func BenchmarkCatalogDeleteAndRestore(b *testing.B) {
@@ -41,6 +42,27 @@ func BenchmarkCatalogDeleteAndRestore(b *testing.B) {
 				if err := store.AddOrUpdate(entry); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkUsenetPlacementEncoding(b *testing.B) {
+	for _, count := range []int{10, 100, 250} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			nzb := &NZB{ID: "test"}
+			for i := range count {
+				nzb.Files = append(nzb.Files, NZBFile{Name: fmt.Sprintf("Show.S01E%03d.mkv", i)})
+			}
+			entry := &Entry{Protocol: config.ProtocolNZB, ActiveProvider: "usenet"}
+			entry.AddUsenetProvider(nzb)
+			b.ReportAllocs()
+			for b.Loop() {
+				data, err := proto.Marshal(EntryToProto(entry))
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.ReportMetric(float64(len(data)), "encoded-B")
 			}
 		})
 	}

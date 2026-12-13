@@ -287,7 +287,6 @@ func (e *Entry) AddUsenetProvider(metadata *NZB) *ProviderEntry {
 			Link: path.Join(e.MountPath, f.Name),
 			Path: path.Join(e.MountPath, f.Name),
 		}
-		e.Providers[f.Name] = providerEntry
 	}
 	e.Providers["usenet"] = providerEntry
 	return providerEntry
