@@ -9,12 +9,25 @@ import (
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 )
 
+// Track startup work until both shutdown and reset can safely retire its stores.
+func (m *Manager) startInitialTask(parent context.Context, task func(context.Context)) {
+	m.startDownloadTask(func() {
+		ctx, cancel := context.WithCancel(m.ctx)
+		defer cancel()
+		stop := context.AfterFunc(parent, cancel)
+		defer stop()
+		if parent.Err() == nil && ctx.Err() == nil {
+			task(ctx)
+		}
+	})
+}
+
 // runInitialCalls performs any initial calls of worker functions
 // for example, call the processQueuedEntries function once
 func (m *Manager) runInitialCalls(ctx context.Context) {
-	go m.refreshDownloadLinks(ctx)
+	m.startInitialTask(ctx, m.refreshDownloadLinks)
 	m.startDownloadTask(m.processQueuedEntries)
-	go m.syncAccounts()
+	m.startInitialTask(ctx, func(context.Context) { m.syncAccounts() })
 }
 
 func (m *Manager) syncAccounts() {

@@ -177,23 +177,18 @@ func New() *Manager {
 		Transport: transport,
 	}
 
-	usenetTimeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
-	if err != nil {
-		usenetTimeout = 10 * time.Minute
-	}
-
 	instance := &Manager{
-		storage:                strg,
-		clients:                xsync.NewMap[string, debrid.Client](),
-		logger:                 _logger,
-		migrationJobs:          xsync.NewMap[string, *storage.SwitcherJob](),
-		config:                 cfg,
-		arr:                    arr.New(),
-		queue:                  newQueue(strg, cfg.RemoveStalledAfter),
-		ctx:                    ctx,
-		ready:                  make(chan struct{}),
-		streamClient:           streamClient,
-		usenetTimeout:          usenetTimeout,
+		storage:       strg,
+		clients:       xsync.NewMap[string, debrid.Client](),
+		logger:        _logger,
+		migrationJobs: xsync.NewMap[string, *storage.SwitcherJob](),
+		config:        cfg,
+		arr:           arr.New(),
+		queue:         newQueue(strg, cfg.RemoveStalledAfter),
+		ctx:           ctx,
+		ready:         make(chan struct{}),
+		streamClient:  streamClient,
+
 		debridSpeedTestResults: xsync.NewMap[string, debridTypes.SpeedTestResult](),
 		activeStreams:          xsync.NewMap[string, *ActiveStream](),
 		processingEntries:      xsync.NewMap[string, struct{}](),
@@ -204,6 +199,15 @@ func New() *Manager {
 
 	// Create migrator
 	return instance
+}
+
+func (m *Manager) resetDownloadSettings(cfg *config.Config) {
+	m.queueRestored.Store(false)
+	timeout, err := utils.ParseDuration(cfg.Usenet.ProcessingTimeout)
+	if err != nil {
+		timeout = 10 * time.Minute
+	}
+	m.usenetTimeout = timeout
 }
 
 func (m *Manager) init() {
@@ -228,6 +232,7 @@ func (m *Manager) init() {
 	}
 
 	m.config = cfg
+	m.resetDownloadSettings(cfg)
 
 	// Recreate queue with new config
 	m.queue = newQueue(m.storage, cfg.RemoveStalledAfter)
@@ -481,8 +486,11 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 
-	go func() {
+	m.startInitialTask(ctx, func(ctx context.Context) {
 		m.syncTorrents(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 		// Sync NZBs
 		if err := m.syncNZBs(ctx); err != nil {
 			m.logger.Error().Err(err).Msg("Failed to perform initial NZB syncTorrents")
@@ -492,8 +500,14 @@ func (m *Manager) Start(ctx context.Context) error {
 			m.fixNZBFileSizes(ctx)
 		}
 		// Converge the .strm export tree with config applied since last run.
-		m.strm.SweepAsync("startup")
-	}()
+		if ctx.Err() == nil && m.config.Strm.Active() {
+			if rep, err := m.strm.Sweep(ctx); err != nil {
+				m.logger.Warn().Err(err).Msg("Startup STRM sweep failed")
+			} else if len(rep.Errors) > 0 {
+				m.logger.Warn().Int("errors", len(rep.Errors)).Msg("Incomplete startup STRM sweep")
+			}
+		}
+	})
 
 	// Start workers
 	if err := m.StartWorker(ctx); err != nil {
