@@ -275,7 +275,13 @@ func (s *Storage) Delete(infohash string) error {
 	return nil
 }
 
-// Count returns the number of entries
+// Count returns the number of entries, excluding internal records
+// (ForEachMeta already skips them).
 func (s *Storage) Count() (int, error) {
-	return s.entries.Len(), nil
+	count := 0
+	err := s.ForEachMeta(func(*EntryMetaInfo) error {
+		count++
+		return nil
+	})
+	return count, err
 }

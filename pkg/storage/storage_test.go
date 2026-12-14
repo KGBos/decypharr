@@ -94,6 +94,9 @@ func TestStartupWithoutMigrationLeavesNoBackups(t *testing.T) {
 // The migration status record shares the entries store; entry iteration must
 // not surface it as an entry with an empty name.
 func TestEntryIterationSkipsInternalKeys(t *testing.T) {
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+
 	s, err := NewStorage(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -127,6 +130,9 @@ func TestEntryIterationSkipsInternalKeys(t *testing.T) {
 	}
 	if metas != 1 || entries != 1 || batched != 1 || len(listed) != 1 {
 		t.Fatalf("got meta=%d each=%d batch=%d list=%d, want 1 each", metas, entries, batched, len(listed))
+	}
+	if count, err := s.Count(); err != nil || count != 1 {
+		t.Fatalf("Count() = %d, %v; want 1 (internal record excluded)", count, err)
 	}
 	if status, err := s.GetMigrationStatus(); err != nil || status.Completed != 1 {
 		t.Fatalf("migration status lost: %v, %v", status, err)
