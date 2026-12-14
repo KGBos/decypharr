@@ -492,6 +492,8 @@ const refreshMissingGrace = 30 * time.Minute
 // addedRecently reports whether the entry or its placement on this provider
 // was created within refreshMissingGrace of now.
 func addedRecently(entry *storage.Entry, placement *storage.ProviderEntry, now time.Time) bool {
-	recent := func(t time.Time) bool { return !t.IsZero() && now.Sub(t) < refreshMissingGrace }
+	recent := func(t time.Time) bool {
+		return !t.IsZero() && !t.After(now) && now.Sub(t) < refreshMissingGrace
+	}
 	return recent(entry.CreatedAt) || (placement != nil && recent(placement.AddedAt))
 }

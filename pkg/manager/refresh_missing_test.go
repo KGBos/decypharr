@@ -74,3 +74,30 @@ func TestRefreshStillDeletesOldEntryMissingFromProviderList(t *testing.T) {
 		t.Fatalf("toDelete = %v, want the old entry deleted", toDelete)
 	}
 }
+
+func TestAddedRecentlyGraceBounds(t *testing.T) {
+	now := time.Date(2026, time.December, 14, 18, 0, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name      string
+		timestamp time.Time
+		want      bool
+	}{
+		{name: "future", timestamp: now.Add(time.Minute)},
+		{name: "now", timestamp: now, want: true},
+		{name: "just inside cutoff", timestamp: now.Add(-30*time.Minute + time.Nanosecond), want: true},
+		{name: "exact cutoff", timestamp: now.Add(-30 * time.Minute)},
+		{name: "unset"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entry := &storage.Entry{CreatedAt: test.timestamp}
+			if got := addedRecently(entry, nil, now); got != test.want {
+				t.Errorf("entry recent = %v, want %v", got, test.want)
+			}
+
+			placement := &storage.ProviderEntry{AddedAt: test.timestamp}
+			if got := addedRecently(&storage.Entry{}, placement, now); got != test.want {
+				t.Errorf("placement recent = %v, want %v", got, test.want)
+			}
+		})
+	}
+}
