@@ -9,11 +9,79 @@ import (
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/arr"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
+	"github.com/sirrobot01/decypharr/pkg/notifications"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
+
+func TestNoActionCompletionPreservesExistingFolder(t *testing.T) {
+	queue, entry, dir := newQueueDeleteTest(t)
+	entry.Action = config.DownloadActionNone
+	m := &Manager{
+		queue: queue, arr: arr.New(),
+		Notifications: notifications.New(&config.Notifications{}, zerolog.Nop()),
+	}
+	if err := NewDownloadManager(m).process(t.Context(), entry, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !entry.IsComplete {
+		t.Fatal("no-action import did not complete")
+	}
+	if rows, err := queue.storage.FilterQueued(nil); err != nil || len(rows) != 0 {
+		t.Fatalf("queue after completion = %v, %v", rows, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "video.mkv")); err != nil || string(data) != "test" {
+		t.Fatalf("pre-existing file changed: %q, %v", data, err)
+	}
+}
+
+func TestQueueCleanupOnlyRemovesStagedFileForNoActionNZB(t *testing.T) {
+	queue, entry, dir := newQueueDeleteTest(t)
+	entry.Action = config.DownloadActionNone
+	entry.Protocol = config.ProtocolNZB
+	entry.Magnet = filepath.Join(t.TempDir(), "upload.queued")
+	if err := os.WriteFile(entry.Magnet, []byte("nzb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Update(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.DeleteWhere("", config.ProtocolNZB, "", []string{entry.InfoHash}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(entry.Magnet); !os.IsNotExist(err) {
+		t.Fatalf("expected staged file to be removed, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "video.mkv")); err != nil {
+		t.Fatalf("no-action import removed local content: %v", err)
+	}
+}
+
+func TestQueueCleanupRejectsCategoryRoot(t *testing.T) {
+	for _, name := range []string{"", "."} {
+		t.Run("name="+name, func(t *testing.T) {
+			queue, entry, dir := newQueueDeleteTest(t)
+			entry.Name = name
+			entry.Action = config.DownloadActionDownload
+			if err := queue.Update(entry); err != nil {
+				t.Fatal(err)
+			}
+			if err := queue.Delete(entry.InfoHash, true, nil); err == nil {
+				t.Error("expected invalid download folder to fail cleanup")
+			}
+			if _, err := queue.GetTorrent(entry.InfoHash); err != nil {
+				t.Errorf("failed cleanup lost the queue row: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "video.mkv")); err != nil {
+				t.Errorf("unrelated download removed: %v", err)
+			}
+		})
+	}
+}
 
 func TestQueueDeleteKeepsFilesWhenNotRequested(t *testing.T) {
 	queue, entry, downloadedPath := newQueueDeleteTest(t)
@@ -40,8 +108,27 @@ func TestQueueDeleteRemovesFilesWhenRequested(t *testing.T) {
 	}
 }
 
+func TestQueueCleanupMissingCategoryIsAlreadyDone(t *testing.T) {
+	queue, entry, _ := newQueueDeleteTest(t)
+	entry.SavePath = filepath.Join(t.TempDir(), "missing")
+	if err := queue.Update(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Delete(entry.InfoHash, true, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func newQueueDeleteTest(t *testing.T) (*Queue, *storage.Entry, string) {
 	t.Helper()
+
+	oldPath := config.GetMainPath()
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(func() {
+		config.Reset()
+		config.SetConfigPath(oldPath)
+	})
 
 	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "db"))
 	if err != nil {
@@ -84,9 +171,6 @@ func TestQueueDeleteStalledRemovesStuckQueuedEntries(t *testing.T) {
 		{name: "waiting for a worker", pending: true, removed: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config.Reset()
-			config.SetConfigPath(t.TempDir())
-			t.Cleanup(config.Reset)
 			queue, entry, _ := newQueueDeleteTest(t)
 			queue.removeStalledAfter = time.Hour
 			entry.Status = debridTypes.TorrentStatusQueued

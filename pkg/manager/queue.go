@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -125,11 +126,25 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
 			return fmt.Errorf("remove staged NZB %q: %w", entry.Magnet, err)
 		}
 	}
-	downloadedPath := entry.DownloadPath()
-	if downloadedPath == "" {
+	if entry.Action == config.DownloadActionNone {
 		return nil
 	}
-	if err := os.RemoveAll(downloadedPath); err != nil {
+	// A missing or malformed release name must never turn a single-entry
+	// cleanup into a recursive delete of the category itself.
+	downloadedPath := entry.DownloadPath()
+	rel, err := filepath.Rel(entry.SavePath, downloadedPath)
+	if entry.SavePath == "" || err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return fmt.Errorf("invalid download directory %q under %q", downloadedPath, entry.SavePath)
+	}
+	root, err := os.OpenRoot(entry.SavePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open download directory: %w", err)
+	}
+	defer root.Close()
+	if err := root.RemoveAll(rel); err != nil {
 		return fmt.Errorf("remove downloaded files %q: %w", downloadedPath, err)
 	}
 	return nil
