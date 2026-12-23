@@ -83,15 +83,23 @@ func New(
 	}
 }
 
+// flightKey names the in-flight fetch that callers for the same file share.
+// Viewers and background readers never share one, so a viewer cannot inherit a
+// background fetch's wait or refusal. The priority comes first, where no file
+// name can imitate it.
+func flightKey(ctx context.Context, entry *storage.Entry, filename string) string {
+	priority := "viewer:"
+	if request.IsBackground(ctx) {
+		priority = "background:"
+	}
+	return priority + entry.InfoHash + ":" + filename
+}
+
 // GetLink fetches and validates a download link for a file in an entry.
 // Links are cached at the account level; this service only tracks validation state.
 func (s *Service) GetLink(ctx context.Context, entry *storage.Entry, filename string) (types.DownloadLink, error) {
 	// Use singleflight to deduplicate concurrent requests for the same file
-	key := entry.InfoHash + ":" + filename
-	if request.IsBackground(ctx) {
-		// A viewer must not inherit a background fetch's wait or refusal.
-		key += ":background"
-	}
+	key := flightKey(ctx, entry, filename)
 	v, err, _ := s.singleflight.Do(key, func() (any, error) {
 		return s.fetchAndValidate(ctx, entry, filename, 0)
 	})
@@ -111,7 +119,7 @@ func (s *Service) Refresh(ctx context.Context, entry *storage.Entry, bad types.D
 	if bad.Filename == "" {
 		return emptyDownloadLink, NewPermanentError(ErrEmptyLink, "empty_link")
 	}
-	key := entry.InfoHash + ":" + bad.Filename
+	key := flightKey(ctx, entry, bad.Filename)
 	v, err, _ := s.singleflight.Do(key, func() (any, error) {
 		return s.invalidateAndRefetch(ctx, entry, bad, 0)
 	})
