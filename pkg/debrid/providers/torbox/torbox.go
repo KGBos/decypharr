@@ -794,7 +794,7 @@ func torboxTorrentError(data *torboxInfo) error {
 		hash = "unknown"
 	}
 
-	return fmt.Errorf("torbox torrent id %d hash %s state %q: %s", data.Id, hash, state, reason)
+	return fmt.Errorf("torbox torrent id %d hash %s state %q: %s: %w", data.Id, hash, state, reason, customerror.TorrentFailedError)
 }
 
 func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
@@ -1039,19 +1039,33 @@ func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 }
 
 func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torrent) (*torboxInfo, error) {
-	var res InfoResponse
-
-	resp, err := tb.doGetWithClient(context.Background(), client, "/api/torrents/mylist", map[string]string{"id": t.Id}, &res)
+	req, err := http.NewRequest(http.MethodGet, tb.Host+"/api/torrents/mylist?"+url.Values{"id": {t.Id}}.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
+	// Do, not DoJSON: a 404 body says whether the torrent is really gone.
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer request.DrainAndClose(resp.Body)
 
+	var res InfoResponse
+	decodeErr := request.DecodeJSON(resp, &res)
+	// Only this answer proves the torrent is gone. The queue stops polling on
+	// it, so an error envelope or an empty body must stay a failed check.
+	if resp.StatusCode == http.StatusNotFound && decodeErr == nil && torboxCode(res.Error) == "ITEM_NOT_FOUND" {
+		return nil, customerror.TorrentNotFoundError
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("decode TorBox torrent %s: %w", t.Id, decodeErr)
+	}
 	data := res.Data
 	if data == nil {
-		return nil, fmt.Errorf("error getting torrent")
+		return nil, fmt.Errorf("torbox returned no data for torrent %s: %s", t.Id, torboxCode(res.Error))
 	}
 	name := data.Name
 

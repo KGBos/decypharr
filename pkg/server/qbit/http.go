@@ -65,12 +65,37 @@ func (q *QBit) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// normalizeStateFilter maps qBittorrent's `filter` query parameter onto a
+// storage.TorrentState.
+//
+// qBittorrent's filter defaults to "all", meaning unfiltered. "all" is not a
+// TorrentState, so forwarding it as one matched no entry and returned an empty
+// list to any client that sent it explicitly. The previous
+// strings.Trim(value, "") was also a no-op — an empty cutset trims nothing.
+func normalizeStateFilter(raw string) string {
+	state := strings.TrimSpace(raw)
+	if strings.EqualFold(state, "all") {
+		return ""
+	}
+	return state
+}
+
+// normalizeHashFilter maps qBittorrent's lone `hashes=all` to no hash filter.
+// This belongs only to the listing handler: the queue's own filter also selects
+// entries to delete, where "all" must stay a literal hash that matches nothing.
+func normalizeHashFilter(hashes []string) []string {
+	if len(hashes) == 1 && strings.EqualFold(strings.TrimSpace(hashes[0]), "all") {
+		return nil
+	}
+	return hashes
+}
+
 func (q *QBit) handleTorrentsInfo(w http.ResponseWriter, r *http.Request) {
 	//log all url params
 	ctx := r.Context()
 	category := getCategory(ctx)
-	state := strings.Trim(r.URL.Query().Get("filter"), "")
-	hashes := getHashes(ctx)
+	state := normalizeStateFilter(r.URL.Query().Get("filter"))
+	hashes := normalizeHashFilter(getHashes(ctx))
 
 	// Convert hashes to filter function
 	torrents, err := q.manager.Queue().ListFilter(category, config.ProtocolTorrent, storage.TorrentState(state), hashes, "added_on", false)

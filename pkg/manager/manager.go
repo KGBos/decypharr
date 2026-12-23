@@ -107,6 +107,7 @@ type Manager struct {
 	// Arr import/re-grab loop. The queue itself handles duplicates while an
 	// entry is present; this gate covers the short window after Arr deletes it.
 	torrentSubmissions *torrentSubmissionGate
+	failedReaddMu      sync.Mutex // serializes dropFailedTorrent
 
 	// Unified active-download queue for torrent and NZB imports.
 	jobQueue  *JobQueue
