@@ -11,6 +11,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -29,6 +30,11 @@ func (c *statusProvider) Config() config.Debrid {
 func (c *statusProvider) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 	return torrent, c.checkErr
 }
+func (c *statusProvider) SubmitMagnet(torrent *types.Torrent) (*types.Torrent, error) {
+	torrent.Id = "17"
+	return torrent, nil
+}
+func (c *statusProvider) Logger() zerolog.Logger     { return zerolog.Nop() }
 func (c *statusProvider) DeleteTorrent(string) error { c.deletions.Add(1); return nil }
 
 func TestProcessQueuedTorrentDeletesOnlyUncached(t *testing.T) {
@@ -91,4 +97,54 @@ func TestFailedChecksStayNonTerminal(t *testing.T) {
 			t.Errorf("IsTerminalTorrentError(%v) = true", err)
 		}
 	}
+}
+
+// goodProvider has the torrent ready.
+type goodProvider struct{ statusProvider }
+
+func (c *goodProvider) Config() config.Debrid {
+	return config.Debrid{Name: "good", Provider: "realdebrid"}
+}
+func (c *goodProvider) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+	torrent.Debrid = "good"
+	torrent.Status = types.TorrentStatusDownloaded
+	return torrent, nil
+}
+
+func TestSendToDebridAfterFailedStatusCheck(t *testing.T) {
+	send := func(t *testing.T, clients map[string]debrid.Client) (*types.Torrent, error) {
+		m := &Manager{clients: xsync.NewMap[string, debrid.Client](), logger: zerolog.Nop()}
+		for name, client := range clients {
+			m.clients.Store(name, client)
+		}
+		return m.SendToDebrid(t.Context(), &ImportRequest{
+			Magnet: &utils.Magnet{InfoHash: "0123456789012345678901234567890123456789", Name: "release"},
+		})
+	}
+
+	t.Run("connection error keeps the torrent pending", func(t *testing.T) {
+		client := &statusProvider{checkErr: errors.New("connection reset")}
+		torrent, err := send(t, map[string]debrid.Client{"provider": client})
+		if err != nil || torrent.Id != "17" || torrent.Status != types.TorrentStatusDownloading {
+			t.Fatalf("SendToDebrid() = %+v, %v; want torrent 17 pending", torrent, err)
+		}
+	})
+	t.Run("confirmed missing is an error without delete", func(t *testing.T) {
+		client := &statusProvider{checkErr: customerror.TorrentNotFoundError}
+		if _, err := send(t, map[string]debrid.Client{"provider": client}); !errors.Is(err, customerror.TorrentNotFoundError) {
+			t.Fatalf("SendToDebrid() error = %v, want TorrentNotFoundError", err)
+		}
+		if got := client.deletions.Load(); got != 0 {
+			t.Fatalf("deletions = %d, want 0", got)
+		}
+	})
+	t.Run("confirmed missing falls back to the next provider", func(t *testing.T) {
+		torrent, err := send(t, map[string]debrid.Client{
+			"provider": &statusProvider{checkErr: customerror.TorrentNotFoundError},
+			"good":     &goodProvider{},
+		})
+		if err != nil || torrent.Debrid != "good" {
+			t.Fatalf("SendToDebrid() = %+v, %v; want the good provider's torrent", torrent, err)
+		}
+	})
 }

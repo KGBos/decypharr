@@ -575,7 +575,9 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		if reported {
 			m.hearsay.RecordAdd(decision, false)
 		}
-		if err != nil && torrent != nil && torrent.Id != "" {
+		// A confirmed-missing torrent has nothing to keep or delete: let it fail
+		// over to the next provider.
+		if err != nil && torrent != nil && torrent.Id != "" && !errors.Is(err, customerror.TorrentNotFoundError) {
 			if !customerror.IsTerminalTorrentError(err) {
 				// The provider accepted the torrent, so it stays there. The
 				// queue finds its real state on the next tick.
