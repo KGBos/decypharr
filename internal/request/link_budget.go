@@ -9,16 +9,19 @@ import (
 const (
 	// DefaultLinkBudgetPerMinute is the default ceiling for a provider's
 	// link-resolution endpoint (TorBox /requestdl), which tolerates far less
-	// traffic than the rest of the API.
-	DefaultLinkBudgetPerMinute = 60.0
+	// traffic than the rest of the API. zurg's published tests measured about
+	// 100 calls per rolling five minutes before an account-wide 429
+	// (https://notes.debridmediamanager.com/zurg/providers/torbox-limits/), and
+	// linkBudgetBurst plus five minutes at this rate is 95.
+	DefaultLinkBudgetPerMinute = 15.0
 	// MaxLinkBudgetPerMinute keeps a typo from removing the ceiling.
 	MaxLinkBudgetPerMinute = 300.0
 
 	// linkBudgetBurst is how many calls may go out back to back after a quiet
 	// spell. Background reads leave linkBudgetReserve of them untouched, so a
 	// viewer pressing play never waits behind a library scan.
-	linkBudgetBurst   = 6.0
-	linkBudgetReserve = 3.0
+	linkBudgetBurst   = 20.0
+	linkBudgetReserve = 10.0
 
 	// linkBudgetPoll bounds each sleep of a waiting call, so a background read
 	// that a viewer joins is promoted promptly.

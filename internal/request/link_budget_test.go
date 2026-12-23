@@ -38,14 +38,14 @@ func TestLinkBudgetCapsOnlyMatchingRequests(t *testing.T) {
 	if waited := clock.now.Sub(start); waited != 0 {
 		t.Fatalf("unmatched requests waited %s", waited)
 	}
-	for range 66 {
+	for range 80 {
 		if err := call(context.Background(), "/requestdl"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// 6 burst tokens, then one a second.
+	// 20 burst tokens, then one a second.
 	if waited := clock.now.Sub(start); waited < 59*time.Second || waited > 62*time.Second {
-		t.Fatalf("66 link requests took %s, want about 60s", waited)
+		t.Fatalf("80 link requests took %s, want about 60s", waited)
 	}
 }
 
@@ -53,13 +53,13 @@ func TestLinkBudgetReservesTokensForViewers(t *testing.T) {
 	status := http.StatusOK
 	_, clock, call := newLinkBudgetTest(&status)
 	background := WithBackground(context.Background(), nil)
-	for range 20 {
+	for range 40 {
 		if err := call(background, "/requestdl"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	before := clock.now
-	for range 3 {
+	for range 10 {
 		if err := call(context.Background(), "/requestdl"); err != nil {
 			t.Fatal(err)
 		}
@@ -114,5 +114,12 @@ func TestWaitingBackgroundCallIsPromoted(t *testing.T) {
 	}
 	if b.links.tokens != 1 || b.links.waiting != 0 {
 		t.Fatalf("tokens=%v waiting=%d", b.links.tokens, b.links.waiting)
+	}
+}
+
+// The default must stay under 100 calls in any five minutes, burst included.
+func TestDefaultLinkBudgetStaysUnderMeasuredLimit(t *testing.T) {
+	if most := linkBudgetBurst + 5*DefaultLinkBudgetPerMinute; most >= 100 {
+		t.Fatalf("default allows %v calls in five minutes, want under 100", most)
 	}
 }
