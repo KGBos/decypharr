@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/sirrobot01/decypharr/internal/logger"
+	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/mount/dfs/vfs"
 )
@@ -30,6 +32,8 @@ type Handle struct {
 	content    []byte
 	streamFile *vfs.StreamingFile
 	closed     atomic.Bool
+	probeOnce  sync.Once
+	probe      bool // opened by ffprobe; decided on the first read
 	logger     *logger.RateLimitedEvent
 }
 
@@ -53,6 +57,11 @@ func (fh *Handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRe
 
 	if off >= fh.streamFile.Size() {
 		return fuse.ReadResultData([]byte{}), 0
+	}
+
+	fh.probeOnce.Do(func() { fh.probe = isProbeCaller(ctx) })
+	if fh.probe {
+		ctx = request.WithBackground(ctx, nil)
 	}
 
 	// Apply per-read timeout so a stalled download can't block this goroutine
