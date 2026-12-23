@@ -1,6 +1,7 @@
 package webdav
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -23,6 +25,18 @@ var streamCopyBufPool = sync.Pool{
 		b := make([]byte, 1<<20)
 		return &b
 	},
+}
+
+// backgroundHeader lets a WebDAV client declare its reads library work, for
+// example a mount that only feeds a media indexer. They then yield to viewers
+// on the provider's link budget.
+const backgroundHeader = "X-Decypharr-Background"
+
+func readContext(r *http.Request) context.Context {
+	if background, _ := strconv.ParseBool(r.Header.Get(backgroundHeader)); background {
+		return request.WithBackground(r.Context(), nil)
+	}
+	return r.Context()
 }
 
 func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, w http.ResponseWriter, r *http.Request) error {
@@ -52,7 +66,7 @@ func (h *Handler) StreamResponse(entry *storage.Entry, name string, size int64, 
 		strings.HasPrefix(strings.ToLower(client), "rclone/") {
 		owner = manager.RewindOwnerDownstream
 	}
-	stream, err := h.manager.OpenStreamWithRewindOwner(r.Context(), entry, name, start, client, owner)
+	stream, err := h.manager.OpenStreamWithRewindOwner(readContext(r), entry, name, start, client, owner)
 	if err != nil {
 		return customerror.NewError(err, http.StatusInternalServerError, "server.internal_error", false, false)
 	}
