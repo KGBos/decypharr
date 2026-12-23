@@ -480,7 +480,7 @@ func (e *Entry) MarkAsError(err error) {
 		return r
 	}, strings.ToValidUTF8(err.Error(), "\uFFFD"))
 	if runes := []rune(msg); len(runes) > maxErrorMessageRunes {
-		msg = string(runes[:maxErrorMessageRunes]) + "..."
+		msg = string(runes[:maxErrorMessageRunes-3]) + "..."
 	}
 	e.LastError = msg
 	e.ErrorCount++

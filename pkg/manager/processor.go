@@ -31,11 +31,8 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 	// A failed queue entry is never processed again. Drop it (and its
 	// submission-gate key) so the arr's re-grab of the same hash starts over
 	// instead of being swallowed as a duplicate until restart.
-	if existing, err := m.queue.GetTorrent(importReq.Magnet.InfoHash); err == nil && existing.State == storage.EntryStateError {
-		if err := m.queue.Delete(existing.InfoHash, false, nil); err != nil {
-			return fmt.Errorf("failed to remove failed queue entry: %w", err)
-		}
-		m.torrentSubmissions.forget(key)
+	if err := m.dropFailedTorrent(importReq.Magnet.InfoHash, key); err != nil {
+		return err
 	}
 
 	// A hash submitted within the dedup window is not resubmitted (#308). While
@@ -60,6 +57,23 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 		}
 		return m.addNewTorrent(ctx, importReq)
 	})
+}
+
+// dropFailedTorrent removes the failed queue entry for infoHash, if there is
+// one. The lock covers the check, the removal and the gate key, so a concurrent
+// re-grab cannot act on a stale read and delete the entry that replaced it.
+func (m *Manager) dropFailedTorrent(infoHash, key string) error {
+	m.failedReaddMu.Lock()
+	defer m.failedReaddMu.Unlock()
+	existing, err := m.queue.GetTorrent(infoHash)
+	if err != nil || existing.State != storage.EntryStateError {
+		return nil
+	}
+	if err := m.queue.Delete(existing.InfoHash, false, nil); err != nil {
+		return fmt.Errorf("failed to remove failed queue entry: %w", err)
+	}
+	m.torrentSubmissions.forget(key)
+	return nil
 }
 
 func (m *Manager) addNewTorrent(ctx context.Context, importReq *ImportRequest) error {

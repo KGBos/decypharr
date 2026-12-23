@@ -29,7 +29,7 @@ func TestMarkAsErrorStoresCleanText(t *testing.T) {
 	if !strings.HasPrefix(e.LastError, "no segments built for file a b c\uFFFD") {
 		t.Fatalf("LastError = %q", e.LastError[:64])
 	}
-	if n := utf8.RuneCountInString(e.LastError); n > maxErrorMessageRunes+3 {
-		t.Fatalf("LastError has %d runes, want at most %d", n, maxErrorMessageRunes+3)
+	if n := utf8.RuneCountInString(e.LastError); n != maxErrorMessageRunes {
+		t.Fatalf("LastError has %d runes, want %d", n, maxErrorMessageRunes)
 	}
 }

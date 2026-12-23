@@ -80,12 +80,22 @@ func normalizeStateFilter(raw string) string {
 	return state
 }
 
+// normalizeHashFilter maps qBittorrent's lone `hashes=all` to no hash filter.
+// This belongs only to the listing handler: the queue's own filter also selects
+// entries to delete, where "all" must stay a literal hash that matches nothing.
+func normalizeHashFilter(hashes []string) []string {
+	if len(hashes) == 1 && strings.EqualFold(strings.TrimSpace(hashes[0]), "all") {
+		return nil
+	}
+	return hashes
+}
+
 func (q *QBit) handleTorrentsInfo(w http.ResponseWriter, r *http.Request) {
 	//log all url params
 	ctx := r.Context()
 	category := getCategory(ctx)
 	state := normalizeStateFilter(r.URL.Query().Get("filter"))
-	hashes := getHashes(ctx)
+	hashes := normalizeHashFilter(getHashes(ctx))
 
 	// Convert hashes to filter function
 	torrents, err := q.manager.Queue().ListFilter(category, config.ProtocolTorrent, storage.TorrentState(state), hashes, "added_on", false)

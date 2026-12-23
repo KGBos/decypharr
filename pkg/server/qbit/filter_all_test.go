@@ -45,3 +45,16 @@ func TestTrimWithEmptyCutsetIsANoOp(t *testing.T) {
 		t.Fatal("strings.Trim with an empty cutset unexpectedly trimmed something")
 	}
 }
+
+func TestNormalizeHashFilter(t *testing.T) {
+	for _, raw := range []string{"all", " ALL "} {
+		if got := normalizeHashFilter([]string{raw}); got != nil {
+			t.Errorf("normalizeHashFilter(%q) = %q, want no filter", raw, got)
+		}
+	}
+	for _, hashes := range [][]string{{"aabbcc"}, {"all", "aabbcc"}} {
+		if got := normalizeHashFilter(hashes); len(got) != len(hashes) {
+			t.Errorf("normalizeHashFilter(%q) = %q, want it unchanged", hashes, got)
+		}
+	}
+}

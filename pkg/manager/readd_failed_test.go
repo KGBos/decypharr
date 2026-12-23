@@ -83,3 +83,33 @@ func TestReaddOfActiveTorrentIsStillIgnored(t *testing.T) {
 		t.Fatalf("active entry = %#v, %v; want it kept", entry, err)
 	}
 }
+
+// A re-grab that waited while another one replaced the failed entry must not
+// delete the replacement.
+func TestDropFailedTorrentKeepsReplacement(t *testing.T) {
+	m, req := newReaddTest(t)
+	key := torrentSubmissionKey(req)
+	hash := req.Magnet.InfoHash
+	addQueued(t, m, req, true)
+
+	m.failedReaddMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- m.dropFailedTorrent(hash, key) }()
+	if err := m.queue.Delete(hash, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	addQueued(t, m, req, false)
+	m.torrentSubmissions.mark(key, time.Now())
+	m.failedReaddMu.Unlock()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	entry, err := m.queue.GetTorrent(hash)
+	if err != nil || entry.State != storage.EntryStateDownloading {
+		t.Fatalf("replacement = %#v, %v; want it kept", entry, err)
+	}
+	if !m.torrentSubmissions.suppressed(key) {
+		t.Fatal("the replacement's submission key was forgotten")
+	}
+}
