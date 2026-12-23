@@ -276,16 +276,17 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		uncachedLimiter:       uncachedLimiter,
 		logger:                _log,
 	}
+	isRequestdl := requestdlMatcher(func() string { return tb.Host })
+	// Also on a reload, so a changed requestdl_budget takes effect.
+	throttle.UseLinkBudget(func(r *http.Request) bool {
+		_, ok := isRequestdl(r)
+		return ok
+	}, requestdlPerMinute(dc, _log))
 	if !existing {
 		// Consecutive /requestdl 5xx responses pause that torrent's requests,
 		// and an outage across many torrents pauses the endpoint (bounded by
 		// torbox_backoff_max); the 429 breaker does not open on 5xx.
-		isRequestdl := requestdlMatcher(func() string { return tb.Host })
 		throttle.UseFailureBackoff(isRequestdl, backoffMax)
-		throttle.UseLinkBudget(func(r *http.Request) bool {
-			_, ok := isRequestdl(r)
-			return ok
-		}, requestdlPerMinute(dc, _log))
 		// One ticker per provider gate, including across manager reloads.
 		throttle.StartCounterLogging(context.Background(), request.CounterLogInterval)
 		sharedThrottle.byProvider[key] = throttle

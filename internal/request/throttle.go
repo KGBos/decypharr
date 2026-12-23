@@ -493,6 +493,9 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := t.throttle.Before(); err != nil {
 		return nil, err
 	}
+	if err := t.throttle.backgroundRefusal(ctx, req); err != nil {
+		return nil, err
+	}
 	if err := t.throttle.persistPending(); err != nil {
 		t.throttle.logger.Error().Err(err).Msg("TorBox gate journal unavailable; refusing provider request")
 		return nil, &ThrottleError{RetryAfter: -1}

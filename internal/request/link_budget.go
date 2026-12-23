@@ -69,20 +69,43 @@ type linkBudget struct {
 }
 
 // UseLinkBudget caps the requests selected by match at perMinute, serving
-// background calls only from what viewers leave over. Set it once at provider
-// construction, before any request is served.
+// background calls only from what viewers leave over. Calling it again, as a
+// provider reload does, changes the rate and keeps the tokens and any pause.
 func (b *Throttle) UseLinkBudget(match func(*http.Request) bool, perMinute float64) {
 	if !(perMinute > 0) {
 		perMinute = DefaultLinkBudgetPerMinute
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.links = &linkBudget{
-		match:  match,
-		perSec: min(perMinute, MaxLinkBudgetPerMinute) / 60,
-		tokens: linkBudgetBurst,
-		last:   b.now(),
+	perSec := min(perMinute, MaxLinkBudgetPerMinute) / 60
+	if b.links != nil {
+		b.links.refill(b.now())
+		b.links.match, b.links.perSec = match, perSec
+		return
 	}
+	b.links = &linkBudget{match: match, perSec: perSec, tokens: linkBudgetBurst, last: b.now()}
+}
+
+func (l *linkBudget) refill(now time.Time) {
+	if elapsed := now.Sub(l.last); elapsed > 0 {
+		l.tokens = min(linkBudgetBurst, l.tokens+elapsed.Seconds()*l.perSec)
+		l.last = now
+	}
+}
+
+// backgroundRefusal refuses a matching background request while background is
+// paused. takeLinkToken checks it on admission, but a pause can start while the
+// request waits for the wire, so the transport checks again before sending.
+func (b *Throttle) backgroundRefusal(ctx context.Context, req *http.Request) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.links == nil || !b.links.match(req) || !IsBackground(ctx) {
+		return nil
+	}
+	if pause := b.links.pauseUntil.Sub(b.now()); pause > 0 {
+		return &ThrottleError{RetryAfter: pause}
+	}
+	return nil
 }
 
 // BackgroundPause returns how long background link calls stay paused, or zero.
@@ -124,10 +147,7 @@ func (b *Throttle) takeLinkToken(ctx context.Context, req *http.Request) error {
 			queued = true
 			l.waiting++
 		}
-		if elapsed := now.Sub(l.last); elapsed > 0 {
-			l.tokens = min(linkBudgetBurst, l.tokens+elapsed.Seconds()*l.perSec)
-			l.last = now
-		}
+		l.refill(now)
 		need := 1.0
 		if background {
 			need += linkBudgetReserve

@@ -123,3 +123,42 @@ func TestDefaultLinkBudgetStaysUnderMeasuredLimit(t *testing.T) {
 		t.Fatalf("default allows %v calls in five minutes, want under 100", most)
 	}
 }
+
+// limiterFunc runs while a request sits between its token and the wire.
+type limiterFunc func()
+
+func (f limiterFunc) Take() time.Time { f(); return time.Time{} }
+
+func TestQueuedBackgroundCallHonorsNewPause(t *testing.T) {
+	b := NewThrottle(3, time.Minute, 5*time.Minute, zerolog.Nop())
+	clock := &fakeClock{now: time.Unix(1_000_000, 0)}
+	clock.install(b)
+	b.UseLinkBudget(func(*http.Request) bool { return true }, 60)
+	sent := 0
+	rt := &throttleTransport{
+		throttle: b,
+		limiter:  limiterFunc(func() { b.observeLinkBudget(&http.Response{StatusCode: http.StatusTooManyRequests}) }),
+		next: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			sent++
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+	req, _ := http.NewRequestWithContext(WithBackground(context.Background(), nil), http.MethodGet, "http://torbox.test/requestdl", nil)
+	if _, err := rt.RoundTrip(req); BackpressureError(err) == nil || sent != 0 {
+		t.Fatalf("err=%v sent=%d, want a refusal and nothing sent", err, sent)
+	}
+	if _, err := rt.RoundTrip(req.WithContext(context.Background())); err != nil || sent != 1 {
+		t.Fatalf("viewer err=%v sent=%d", err, sent)
+	}
+}
+
+func TestLinkBudgetReloadKeepsState(t *testing.T) {
+	status := http.StatusTooManyRequests
+	b, _, call := newLinkBudgetTest(&status)
+	_ = call(context.Background(), "/requestdl")
+	tokens, pause := b.links.tokens, b.BackgroundPause()
+	b.UseLinkBudget(b.links.match, 15)
+	if b.links.perSec != 0.25 || b.links.tokens != tokens || b.BackgroundPause() != pause || pause == 0 {
+		t.Fatalf("after reload: rate=%v tokens=%v pause=%s, want 0.25, %v, %s", b.links.perSec, b.links.tokens, b.BackgroundPause(), tokens, pause)
+	}
+}
