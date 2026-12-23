@@ -1306,6 +1306,7 @@ func (item *CacheItem) ReadAtContext(ctx context.Context, p []byte, off int64) (
 	if dls == nil {
 		return 0, errors.New("downloaders closed")
 	}
+	dls.noteReader(ctx)
 
 	// Publish before reading so a seek-back protects its new working set from
 	// the pool's disk backstop.

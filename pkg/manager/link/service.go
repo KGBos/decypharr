@@ -88,6 +88,10 @@ func New(
 func (s *Service) GetLink(ctx context.Context, entry *storage.Entry, filename string) (types.DownloadLink, error) {
 	// Use singleflight to deduplicate concurrent requests for the same file
 	key := entry.InfoHash + ":" + filename
+	if request.IsBackground(ctx) {
+		// A viewer must not inherit a background fetch's wait or refusal.
+		key += ":background"
+	}
 	v, err, _ := s.singleflight.Do(key, func() (any, error) {
 		return s.fetchAndValidate(ctx, entry, filename, 0)
 	})
@@ -320,9 +324,8 @@ func (s *Service) fetchLink(ctx context.Context, entry *storage.Entry, filename 
 		Deleted:   file.Deleted,
 	}
 
-	// TorBox resolves its requestdl placeholder with the caller's playback
-	// context, unless the caller already tagged its lane (the mount tags
-	// ffprobe reads as probe work). Its plain GetDownloadLink remains free of
+	// TorBox resolves its requestdl placeholder with the caller's context,
+	// which the mount marks as background for ffprobe reads. Its plain GetDownloadLink remains free of
 	// network calls for repair.
 	var downloadLink types.DownloadLink
 	if playback, ok := client.(interface {

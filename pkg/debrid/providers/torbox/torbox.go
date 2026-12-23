@@ -280,13 +280,32 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 		// Consecutive /requestdl 5xx responses pause that torrent's requests,
 		// and an outage across many torrents pauses the endpoint (bounded by
 		// torbox_backoff_max); the 429 breaker does not open on 5xx.
-		throttle.UseFailureBackoff(requestdlMatcher(func() string { return tb.Host }), backoffMax)
+		isRequestdl := requestdlMatcher(func() string { return tb.Host })
+		throttle.UseFailureBackoff(isRequestdl, backoffMax)
+		throttle.UseLinkBudget(func(r *http.Request) bool {
+			_, ok := isRequestdl(r)
+			return ok
+		}, requestdlPerMinute(dc, _log))
 		// One ticker per provider gate, including across manager reloads.
 		throttle.StartCounterLogging(context.Background(), request.CounterLogInterval)
 		sharedThrottle.byProvider[key] = throttle
 	}
 
 	return tb, nil
+}
+
+// requestdlPerMinute returns the configured /requestdl ceiling, falling back to
+// the default when it is unset or invalid.
+func requestdlPerMinute(dc config.Debrid, log zerolog.Logger) float64 {
+	if dc.RequestdlBudget == "" {
+		return request.DefaultLinkBudgetPerMinute
+	}
+	perMinute, ok := utils.ParseRateValue(dc.RequestdlBudget)
+	if !ok {
+		log.Warn().Str("requestdl_budget", dc.RequestdlBudget).Float64("per_minute", request.DefaultLinkBudgetPerMinute).Msg("Invalid requestdl_budget; using the default")
+		return request.DefaultLinkBudgetPerMinute
+	}
+	return perMinute
 }
 
 // requestdlMatcher selects this provider's /requestdl calls (same scheme and

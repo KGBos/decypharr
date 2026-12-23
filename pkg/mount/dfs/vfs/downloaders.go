@@ -124,6 +124,18 @@ type Downloaders struct {
 	lastBackpressureErr *request.ThrottleError
 	backpressureUntil   time.Time
 	backpressureTimer   *time.Timer
+
+	// viewed is true once a reader other than ffprobe has used this session.
+	// Downloads are shared by every reader of the file, so until then they run
+	// as background work, and the first viewer promotes them.
+	viewed atomic.Bool
+}
+
+// noteReader records whether the reader behind ctx is a viewer.
+func (dls *Downloaders) noteReader(ctx context.Context) {
+	if !dls.viewed.Load() && !request.IsBackground(ctx) {
+		dls.viewed.Store(true)
+	}
 }
 
 // ensureStreamTracked makes sure the active stream is registered when reads
@@ -427,6 +439,9 @@ func (dls *Downloaders) DownloadWithPriority(ctx context.Context, r ranges.Range
 		return false, errors.New("downloaders closed")
 	}
 
+	// Again under the lock: a StopAll we just waited for has cleared it.
+	dls.noteReader(ctx)
+
 	// Lazy restart: if we went idle, restart the kicker goroutine.
 	if dls.idle {
 		dls.idle = false
@@ -435,12 +450,13 @@ func (dls *Downloaders) DownloadWithPriority(ctx context.Context, r ranges.Range
 
 	// Fast path: already have it
 	if dls.item.HasRange(r) {
-		if err := dls.ensureDownloaderLocked(r, priority); err != nil {
-			dls.mu.Unlock()
-			return true, err
-		}
+		err := dls.ensureDownloaderLocked(r, priority)
 		dls.mu.Unlock()
-		return true, nil
+		if request.BackpressureError(err) != nil {
+			// Only the read-ahead is held back; the bytes asked for are here.
+			err = nil
+		}
+		return true, err
 	}
 
 	// Reject immediately if provider is in backpressure cooldown that cannot be waited out
@@ -605,6 +621,11 @@ func (dls *Downloaders) currentBackpressureLocked() *request.ThrottleError {
 		} else {
 			// Provider gate cooldown has expired
 			dls.lastBackpressureErr = nil
+			if !dls.viewed.Load() {
+				if pause := gate.BackgroundPause(); pause > 0 {
+					return &request.ThrottleError{RetryAfter: pause}
+				}
+			}
 			return nil
 		}
 	}
@@ -777,7 +798,7 @@ func (dls *Downloaders) newDownloaderLocked(r ranges.Range, targetEnd int64, pri
 	// Each downloader gets its own context derived from the Downloaders context.
 	// stop() cancels dlCtx, which interrupts any in-flight manager.Stream call
 	// without having to cancel the shared dls.ctx.
-	dlCtx, dlCancel := context.WithCancel(dls.ctx)
+	dlCtx, dlCancel := context.WithCancel(request.WithBackground(dls.ctx, func() bool { return !dls.viewed.Load() }))
 
 	dl := &downloader{
 		dls:              dls,
@@ -1218,6 +1239,7 @@ func (dls *Downloaders) StopAll() {
 	dls.mu.Lock()
 	if !dls.closed {
 		dls.ctx, dls.cancel = context.WithCancel(dls.parentCtx)
+		dls.viewed.Store(false)
 		// Reset error budget for the next session. Accumulated errors from
 		// the current session must not poison resumed playback.
 		dls.errorCount = 0

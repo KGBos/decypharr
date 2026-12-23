@@ -84,6 +84,7 @@ type Throttle struct {
 	journal                             *gateJournal
 	uncertain                           bool
 	failure                             *failureBackoff
+	links                               *linkBudget
 }
 
 func NewThrottle(threshold int, cooldown, backoffMax time.Duration, log zerolog.Logger) *Throttle {
@@ -459,6 +460,9 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	if err := gate(); err != nil {
 		return nil, err
 	}
+	if err := t.throttle.takeLinkToken(ctx, req); err != nil {
+		return nil, err
+	}
 	if t.limiter != nil {
 		t.limiter.Take()
 	}
@@ -502,6 +506,11 @@ func (t *throttleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	resp, err := t.next.RoundTrip(req)
 	t.throttle.Observe(resp, t.read)
 	t.throttle.observeFailure(req, resp)
+	t.throttle.observeLinkBudget(resp)
+	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		// The path never carries credentials; the query string can.
+		t.throttle.logger.Warn().Str("endpoint", req.URL.Path).Bool("background", IsBackground(ctx)).Msg("TorBox rate limited this endpoint")
+	}
 	if outcomeErr := t.throttle.persistOutcome(resp, err); outcomeErr != nil {
 		t.throttle.logger.Error().Err(outcomeErr).Str("wire_failure", wireFailureClass(err)).Msg("TorBox gate outcome not durable; refusing further requests")
 		if resp != nil && resp.Body != nil {
