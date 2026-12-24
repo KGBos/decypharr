@@ -311,8 +311,11 @@ func TestSubmitMagnetCachePreflight(t *testing.T) {
 
 func TestGetTorboxStatusKeepsIncompleteDownloadsRetryable(t *testing.T) {
 	tb := &Torbox{}
-	if got := tb.getTorboxStatus("incomplete", false); got != types.TorrentStatusDownloading {
-		t.Fatalf("getTorboxStatus(incomplete) = %q, want downloading", got)
+	// TorBox reports "checking" for a new uncached torrent before it finds peers.
+	for _, state := range []string{"incomplete", "checking"} {
+		if got := tb.getTorboxStatus(state, false); got != types.TorrentStatusDownloading {
+			t.Errorf("getTorboxStatus(%s) = %q, want downloading", state, got)
+		}
 	}
 }
 
