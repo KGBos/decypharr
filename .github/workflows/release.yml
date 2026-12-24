@@ -3,12 +3,12 @@ name: Release
 on:
   push:
     # Release branches follow the DUMB fork layout: kgbos/v<upstream version>
-    # holds the upstream tag plus labelled `ours:` patches. Only liteflix tags
-    # build here, so mirroring an upstream tag (e.g. v2.7.2) does not release.
+    # holds the upstream tag plus labelled `ours:` patches. Merges collect
+    # there; only a bump of liteflix/VERSION releases (see liteflix/README.md).
     branches:
       - 'kgbos/v*'
-    tags:
-      - 'v*-liteflix*'
+    paths:
+      - liteflix/VERSION
 
 permissions:
   contents: write
@@ -17,39 +17,38 @@ env:
   LDFLAGS_PKG: github.com/sirrobot01/decypharr/pkg/version
 
 jobs:
-  # Determine release channel and tag/version
+  # Read the tag and notes from liteflix/, and refuse a tag that exists
   prepare:
+    # A new upstream line starts from an existing VERSION; that isn't a bump.
+    if: ${{ !github.event.created }}
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - name: Extract version, channel, and tag
+      - uses: actions/checkout@v4
+
+      - name: Read the release number and notes
         id: meta
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            VERSION="${TAG#v}"
-            if [[ "$TAG" == *"-beta"* ]]; then
-              CHANNEL="beta"
-            elif [[ "$TAG" == *"-rc"* ]]; then
-              CHANNEL="rc"
-            else
-              CHANNEL="stable"
-            fi
-          else
-            DATE=$(date -u +'%Y%m%d%H%M%S')
-            SHORT_SHA="${GITHUB_SHA::7}"
-            # kgbos/v2.7.2 -> 2.7.2
-            BASE="${GITHUB_REF_NAME#kgbos/v}"
-            TAG="v${BASE}-liteflix.${DATE}.${SHORT_SHA}"
-            VERSION="${BASE}-liteflix.${DATE}.${SHORT_SHA}"
-            CHANNEL="stable"
+          TAG="$(scripts/liteflix-release.sh "$GITHUB_REF_NAME" notes.md)"
+          # Its own command, so a failed lookup stops the job. A tag on this
+          # same commit is left over from a run that failed while publishing.
+          FOUND="$(git ls-remote origin "refs/tags/${TAG}")"
+          if [ -n "$FOUND" ] && [ "${FOUND%%[[:space:]]*}" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} already exists on another commit; bump liteflix/VERSION"
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "channel=stable" >> "$GITHUB_OUTPUT"
+
+      - name: Upload notes
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: notes.md
 
   # Build Linux binaries (CGO required for FUSE + rapidyenc)
   build-linux:
@@ -160,21 +159,22 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
         run: |
-          PRERELEASE=""
-          LATEST="--latest"
-          if [ "$CHANNEL" != "stable" ]; then
-            PRERELEASE="--prerelease"
-            LATEST="--latest=false"
+          mv dist/notes.md notes.md
+          # Tag the commit this run built, then check it. A release made for an
+          # existing tag keeps that tag's commit, so --target can't be trusted.
+          # Creating the ref fails if the tag exists; the check then decides.
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent || true
+          TAGGED="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)"
+          if [ "$TAGGED" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} points at ${TAGGED}, not ${GITHUB_SHA}, which was built"
+            exit 1
           fi
-
-          # Tag the commit this run built. Without --target, gh tags the
-          # default branch (master), so the tag would name other code.
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "decypharr ${TAG}" \
+            --verify-tag \
+            --title "Decypharr ${TAG#v}" \
+            --notes-file notes.md \
             --generate-notes \
-            "$LATEST" \
-            $PRERELEASE
+            --latest

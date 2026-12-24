@@ -17,6 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the release number and notes
+        if: hashFiles('liteflix/VERSION') != '' && startsWith(github.base_ref || github.ref_name, 'kgbos/v')
+        env:
+          RELEASE_BRANCH: ${{ github.base_ref || github.ref_name }}
+        run: scripts/liteflix-release.sh "$RELEASE_BRANCH"
+
       - name: Install FUSE dependencies
         run: |
           sudo apt-get update
