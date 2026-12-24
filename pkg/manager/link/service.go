@@ -34,7 +34,26 @@ const (
 	// maxCooldownSkips bounds how many freshly dealt links are discarded for
 	// pointing at cooling hosts before falling back to the last one dealt.
 	maxCooldownSkips = 3
+	// notFoundMemoTTL is how long a 404 on a dealt link stands before one
+	// fresh link is tried. TorBox can answer 404 for a file it has. Reads in
+	// between get the remembered 404, so a dead file costs at most one
+	// provider link request per file in this time.
+	notFoundMemoTTL = 5 * time.Minute
 )
+
+// notFoundMemo is a remembered 404 that lapses at until.
+type notFoundMemo struct {
+	err   *Error
+	until time.Time
+}
+
+func (e *notFoundMemo) Error() string { return e.err.Error() }
+func (e *notFoundMemo) Unwrap() error { return e.err }
+
+func notFoundLapsed(err error) bool {
+	memo, ok := errors.AsType[*notFoundMemo](err)
+	return ok && !time.Now().Before(memo.until)
+}
 
 var (
 	emptyDownloadLink = types.DownloadLink{}
@@ -162,6 +181,15 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		link = fresh
 	}
 
+	// Validated below like any other link, so another 404 is remembered again.
+	if memo, ok := s.validated.Load(link.DownloadLink); ok && notFoundLapsed(memo) {
+		fresh, refetchErr := s.invalidateAndRefetch(ctx, entry, link, attempt)
+		if refetchErr != nil {
+			return fresh, refetchErr
+		}
+		link = fresh
+	}
+
 	// Is link already validated
 	// Check if we've already validated this link
 	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
@@ -229,6 +257,13 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	// the map; resetting merely costs a re-validation per link.
 	if s.validated.Size() > maxValidatedEntries {
 		s.validated.Clear()
+	}
+	if linkErr := GetLinkError(validationErr); linkErr != nil && linkErr.Code == "404" {
+		s.logger.Warn().
+			Str("file", filename).
+			Dur("retry_after", notFoundMemoTTL).
+			Msg("Provider link answered 404; trying a fresh link later")
+		validationErr = &notFoundMemo{err: linkErr, until: time.Now().Add(notFoundMemoTTL)}
 	}
 	s.validated.Store(link.DownloadLink, validationErr)
 

@@ -1,8 +1,11 @@
 package utils
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // videoExtensions is a set of known video file extensions (lowercase, without dot)
@@ -48,6 +51,26 @@ func RemoveInvalidChars(value string) string {
 		}
 		return r
 	}, value)
+}
+
+// maxFileName is the longest path component, in bytes, that ext4 and most
+// other filesystems accept.
+const maxFileName = 255
+
+// BoundFileName shortens a name that no filesystem would accept. A checksum of
+// the full name keeps two long names with the same beginning apart. Shorter
+// names are returned unchanged.
+func BoundFileName(name string) string {
+	if len(name) <= maxFileName {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	suffix := "-" + hex.EncodeToString(sum[:4])
+	cut := maxFileName - len(suffix)
+	for cut > 0 && !utf8.RuneStart(name[cut]) {
+		cut--
+	}
+	return name[:cut] + suffix
 }
 
 func RemoveExtension(value string) string {

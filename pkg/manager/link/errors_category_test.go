@@ -172,10 +172,11 @@ func TestPersistentTransientFailureKeepsRequestdlBounded(t *testing.T) {
 	}
 }
 
-// 404 stays permanent by design — the fork's immunity to upstream #381's
-// requestdl flood — so a 404 survives provider recovery and is never
-// refetched. This is the deliberate counter-case to the transient codes.
-func TestProvider404RemainsPermanent(t *testing.T) {
+// 404 is remembered by design — the fork's immunity to upstream #381's
+// requestdl flood — so reads soon after it do not refetch, even when the
+// provider has recovered. This is the deliberate counter-case to the
+// transient codes.
+func TestProvider404IsRemembered(t *testing.T) {
 	var failing atomic.Bool
 	failing.Store(true)
 	service, entry, client := newLinkTestHarness(t, func() int {
@@ -193,7 +194,7 @@ func TestProvider404RemainsPermanent(t *testing.T) {
 
 	failing.Store(false)
 	if _, err := service.GetLink(context.Background(), entry, "movie"); err == nil {
-		t.Fatal("memoised permanent 404 should outlive provider recovery")
+		t.Fatal("a remembered 404 should not be refetched right away")
 	}
 	if client.deletes != 0 || client.requestdls != 1 {
 		t.Fatalf("deletes=%d requestdls=%d; want no invalidation and one resolve", client.deletes, client.requestdls)
