@@ -1,12 +1,12 @@
 name: Release
 
+# Merging does not release. Several merges are bundled into one release, made by
+# pushing a tag on the release branch kgbos/v<upstream version>:
+#   v2.7.2-liteflix.1.0   upstream v2.7.2, our release 1.0
+# Raise the second number for small changes (1.1), the first for big ones (2.0),
+# and start again at 1.0 on a new upstream version.
 on:
   push:
-    # Release branches follow the DUMB fork layout: kgbos/v<upstream version>
-    # holds the upstream tag plus labelled `ours:` patches. Only liteflix tags
-    # build here, so mirroring an upstream tag (e.g. v2.7.2) does not release.
-    branches:
-      - 'kgbos/v*'
     tags:
       - 'v*-liteflix*'
 
@@ -17,39 +17,33 @@ env:
   LDFLAGS_PKG: github.com/sirrobot01/decypharr/pkg/version
 
 jobs:
-  # Determine release channel and tag/version
+  # Check the tag before building anything
   prepare:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      channel: ${{ steps.meta.outputs.channel }}
       tag: ${{ steps.meta.outputs.tag }}
     steps:
-      - name: Extract version, channel, and tag
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag and its branch
         id: meta
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/}"
-            VERSION="${TAG#v}"
-            if [[ "$TAG" == *"-beta"* ]]; then
-              CHANNEL="beta"
-            elif [[ "$TAG" == *"-rc"* ]]; then
-              CHANNEL="rc"
-            else
-              CHANNEL="stable"
-            fi
-          else
-            DATE=$(date -u +'%Y%m%d%H%M%S')
-            SHORT_SHA="${GITHUB_SHA::7}"
-            # kgbos/v2.7.2 -> 2.7.2
-            BASE="${GITHUB_REF_NAME#kgbos/v}"
-            TAG="v${BASE}-liteflix.${DATE}.${SHORT_SHA}"
-            VERSION="${BASE}-liteflix.${DATE}.${SHORT_SHA}"
-            CHANNEL="stable"
+          TAG="$GITHUB_REF_NAME"
+          N='(0|[1-9][0-9]*)'
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)-liteflix\.[1-9][0-9]*\.${N}$ ]]; then
+            echo "::error::Tag $TAG is not v<upstream version>-liteflix.<major>.<minor>, e.g. v2.7.2-liteflix.1.0"
+            exit 1
+          fi
+          BRANCH="kgbos/v${BASH_REMATCH[1]}"
+          if ! git merge-base --is-ancestor HEAD "origin/$BRANCH"; then
+            echo "::error::Tag $TAG is not on $BRANCH"
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
   # Build Linux binaries (CGO required for FUSE + rapidyenc)
   build-linux:
@@ -90,7 +84,7 @@ jobs:
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CHANNEL: stable
         run: |
           mkdir -p dist
           go build -trimpath \
@@ -128,7 +122,7 @@ jobs:
           GOOS: windows
           GOARCH: amd64
           VERSION: ${{ needs.prepare.outputs.version }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CHANNEL: stable
         run: |
           mkdir -p dist
           go build -trimpath \
@@ -160,21 +154,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
-          CHANNEL: ${{ needs.prepare.outputs.channel }}
         run: |
-          PRERELEASE=""
-          LATEST="--latest"
-          if [ "$CHANNEL" != "stable" ]; then
-            PRERELEASE="--prerelease"
-            LATEST="--latest=false"
-          fi
-
-          # Tag the commit this run built. Without --target, gh tags the
-          # default branch (master), so the tag would name other code.
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
+            --verify-tag \
             --title "decypharr ${TAG}" \
             --generate-notes \
-            "$LATEST" \
-            $PRERELEASE
+            --latest
