@@ -103,9 +103,16 @@ type Torbox struct {
 	// a torrent present, so a listing reload finishing afterwards does not
 	// overwrite that newer verdict with its staler snapshot.
 	downloadPresentConfirmed map[string]time.Time
+	// recentCreates records when TorBox accepted each torrent, by TorBox ID.
+	// Entries older than createSettleTime are dropped on the next create.
+	recentCreatesMu sync.Mutex
+	recentCreates   map[string]time.Time
 }
 
 const (
+	// createSettleTime is how long after an accepted create a lookup may
+	// still answer ITEM_NOT_FOUND for a torrent that exists.
+	createSettleTime = 2 * time.Minute
 	// downloadPresentTTL bounds how stale the repair probe's listing may be.
 	// The listing used to load once per process, so every sweep after the
 	// first judged newer torrents against a snapshot that predated them.
@@ -723,6 +730,7 @@ func (tb *Torbox) executeSubmission(ctx context.Context, torrent *types.Torrent,
 		}
 	}
 	torrent.Id = strconv.Itoa(id)
+	tb.recordCreate(torrent.Id)
 	if torrent.InfoHash == "" && hash != "" {
 		torrent.InfoHash = hash
 	}
@@ -1058,8 +1066,38 @@ func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 	return err
 }
 
+// recordCreate notes that TorBox just accepted torrentID.
+func (tb *Torbox) recordCreate(torrentID string) {
+	tb.recentCreatesMu.Lock()
+	defer tb.recentCreatesMu.Unlock()
+	if tb.recentCreates == nil {
+		tb.recentCreates = make(map[string]time.Time)
+	}
+	for id, createdAt := range tb.recentCreates {
+		if time.Since(createdAt) >= createSettleTime {
+			delete(tb.recentCreates, id)
+		}
+	}
+	tb.recentCreates[torrentID] = time.Now()
+}
+
+// recentlyCreated reports whether TorBox accepted torrentID so recently that a
+// lookup may not find it yet.
+func (tb *Torbox) recentlyCreated(torrentID string) bool {
+	tb.recentCreatesMu.Lock()
+	defer tb.recentCreatesMu.Unlock()
+	createdAt, ok := tb.recentCreates[torrentID]
+	return ok && time.Since(createdAt) < createSettleTime
+}
+
 func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torrent) (*torboxInfo, error) {
-	req, err := http.NewRequest(http.MethodGet, tb.Host+"/api/torrents/mylist?"+url.Values{"id": {t.Id}}.Encode(), nil)
+	query := url.Values{"id": {t.Id}}
+	settling := tb.recentlyCreated(t.Id)
+	if settling {
+		// TorBox's cached list can predate the create.
+		query.Set("bypass_cache", "true")
+	}
+	req, err := http.NewRequest(http.MethodGet, tb.Host+"/api/torrents/mylist?"+query.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1075,6 +1113,11 @@ func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torre
 	// Only this answer proves the torrent is gone. The queue stops polling on
 	// it, so an error envelope or an empty body must stay a failed check.
 	if resp.StatusCode == http.StatusNotFound && decodeErr == nil && torboxCode(res.Error) == "ITEM_NOT_FOUND" {
+		if settling {
+			// Not proof yet: a failed check keeps the torrent queued, and the
+			// next tick polls it again.
+			return nil, fmt.Errorf("torbox does not list torrent %s yet after accepting it", t.Id)
+		}
 		return nil, customerror.TorrentNotFoundError
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
