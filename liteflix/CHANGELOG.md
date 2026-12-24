@@ -2,6 +2,10 @@
 
 What changed in each Liteflix release of Decypharr, newest first. How to release is in [README.md](README.md).
 
+## 1.1
+
+- A new download is no longer dropped when TorBox accepts it but doesn't list it yet. Decypharr keeps it and checks again for two minutes. (#64)
+
 ## 1.0
 
 The first numbered release. It is what liteflix-server already runs (`v2.7.2-liteflix.20261223195344.ef80d21`) plus:
