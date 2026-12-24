@@ -246,6 +246,11 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 					return s.fetchAndValidate(ctx, entry, filename, attempt)
 				}
 			} else if linkErr.ShouldRefetch() {
+				if retried404 {
+					// This read already spent its one request; the next read
+					// handles the rejected link.
+					return emptyDownloadLink, validationErr
+				}
 				// The link itself is stale or rejected; a fresh one is needed.
 				return s.invalidateAndRefetch(ctx, entry, link, attempt)
 			} else if linkErr.ShouldRetry() {

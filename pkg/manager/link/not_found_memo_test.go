@@ -71,3 +71,34 @@ func testRemembered404(t *testing.T, cooling bool) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// The one replacement can be rejected for another reason than 404. The read
+// must stop there, even on a cooling host, where the usual refetch deals up to
+// four links.
+func TestRejectedReplacementFor404StopsAfterOneRequest(t *testing.T) {
+	status := http.StatusNotFound
+	service, entry, client := newLinkTestHarness(t, func() int { return http.StatusOK })
+	synctest.Test(t, func(t *testing.T) {
+		service.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			w.WriteHeader(status)
+			resp := w.Result()
+			resp.Request = r
+			return resp, nil
+		})}
+		if _, err := service.GetLink(t.Context(), entry, "movie"); err == nil {
+			t.Fatal("GetLink() succeeded on a 404")
+		}
+		time.Sleep(notFoundMemoTTL)
+		service.NoteSlowHost(CDNHost(client.dl), 1)
+
+		status = http.StatusBadRequest
+		_, err := service.GetLink(t.Context(), entry, "movie")
+		if lerr := GetLinkError(err); lerr == nil || lerr.Code != "400" {
+			t.Fatalf("GetLink() error = %v, want the 400", err)
+		}
+		if client.requestdls != 2 {
+			t.Fatalf("requestdls = %d, want the first link and one replacement", client.requestdls)
+		}
+	})
+}
