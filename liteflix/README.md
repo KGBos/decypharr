@@ -10,6 +10,6 @@ Merging a change does not release it. Several merges go out together when the nu
 2. Open a PR that puts the new number in `VERSION` and adds a `## <number>` section to `CHANGELOG.md` saying what changed in plain English.
 3. Merging that PR builds the binaries, tags the commit and publishes the release with those notes.
 
-Never reuse a number: the release fails if its tag exists. Publishing does not change the server. That is a separate pin change in KGBos/liteflix.
+Never reuse a number: the release fails if its tag exists on another commit. Publishing does not change the server. That is a separate pin change in KGBos/liteflix.
 
 Releases before 1.0 are named `v2.7.2-liteflix.<build time>.<commit>`.
