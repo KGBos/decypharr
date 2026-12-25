@@ -2,6 +2,11 @@
 
 What changed in each Liteflix release of Decypharr, newest first. How to release is in [README.md](README.md).
 
+## 1.2
+
+- A new file that TorBox briefly couldn't find works again within about five minutes. Before, it could stay unreadable for about three hours. (#66)
+- Downloads with very long names no longer fail because their folder name is too long. (#66)
+
 ## 1.1
 
 - A new download is no longer dropped when TorBox accepts it but doesn't list it yet. Decypharr keeps it and checks again for two minutes. (#64)
