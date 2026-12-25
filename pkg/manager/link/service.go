@@ -34,7 +34,28 @@ const (
 	// maxCooldownSkips bounds how many freshly dealt links are discarded for
 	// pointing at cooling hosts before falling back to the last one dealt.
 	maxCooldownSkips = 3
+	// hostCooldownCode marks a working link whose CDN host is cooling down.
+	hostCooldownCode = "host_cooldown"
+	// notFoundMemoTTL is how long a 404 on a dealt link stands before one
+	// fresh link is tried. TorBox can answer 404 for a file it has. Reads in
+	// between get the remembered 404, so a dead file costs at most one
+	// provider link request per file in this time.
+	notFoundMemoTTL = 5 * time.Minute
 )
+
+// notFoundMemo is a remembered 404 that lapses at until.
+type notFoundMemo struct {
+	err   *Error
+	until time.Time
+}
+
+func (e *notFoundMemo) Error() string { return e.err.Error() }
+func (e *notFoundMemo) Unwrap() error { return e.err }
+
+func notFoundLapsed(err error) bool {
+	memo, ok := errors.AsType[*notFoundMemo](err)
+	return ok && !time.Now().Before(memo.until)
+}
 
 var (
 	emptyDownloadLink = types.DownloadLink{}
@@ -162,6 +183,19 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		link = fresh
 	}
 
+	// Validated below like any other link, so another 404 is remembered again.
+	// One provider request only: this path never deals again to avoid a
+	// cooling host.
+	retried404 := false
+	if memo, ok := s.validated.Load(link.DownloadLink); ok && notFoundLapsed(memo) {
+		fresh, refetchErr := s.refetch(ctx, entry, link, attempt)
+		if refetchErr != nil {
+			return fresh, refetchErr
+		}
+		link = fresh
+		retried404 = true
+	}
+
 	// Is link already validated
 	// Check if we've already validated this link
 	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
@@ -187,6 +221,9 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 
 	// Validate the link
 	validationErr := s.validateLink(ctx, &link)
+	if linkErr := GetLinkError(validationErr); retried404 && linkErr != nil && linkErr.Code == hostCooldownCode {
+		validationErr = nil // the link works; its host is only slow
+	}
 	// Backpressure is transient provider state, never a cached link failure.
 	if e := request.BackpressureError(validationErr); e != nil {
 		return emptyDownloadLink, e
@@ -209,6 +246,11 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 					return s.fetchAndValidate(ctx, entry, filename, attempt)
 				}
 			} else if linkErr.ShouldRefetch() {
+				if retried404 {
+					// This read already spent its one request; the next read
+					// handles the rejected link.
+					return emptyDownloadLink, validationErr
+				}
 				// The link itself is stale or rejected; a fresh one is needed.
 				return s.invalidateAndRefetch(ctx, entry, link, attempt)
 			} else if linkErr.ShouldRetry() {
@@ -229,6 +271,13 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	// the map; resetting merely costs a re-validation per link.
 	if s.validated.Size() > maxValidatedEntries {
 		s.validated.Clear()
+	}
+	if linkErr := GetLinkError(validationErr); linkErr != nil && linkErr.Code == "404" {
+		s.logger.Warn().
+			Str("file", filename).
+			Dur("retry_after", notFoundMemoTTL).
+			Msg("Provider link answered 404; trying a fresh link later")
+		validationErr = &notFoundMemo{err: linkErr, until: time.Now().Add(notFoundMemoTTL)}
 	}
 	s.validated.Store(link.DownloadLink, validationErr)
 
@@ -484,7 +533,7 @@ func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) er
 		if s.hostCooling(finalHost(resp)) {
 			return NewRefetchableError(
 				fmt.Errorf("CDN host %s in slow-stream cooldown", finalHost(resp)),
-				"host_cooldown",
+				hostCooldownCode,
 			)
 		}
 		return nil
@@ -592,8 +641,9 @@ func (s *Service) disableLinkAccount(link types.DownloadLink, linkErr *Error) er
 	return nil
 }
 
-// invalidateAndRefetch removes a link from both validation tracking and account cache
-func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
+// refetch drops a link from validation tracking and the account cache, and
+// fetches one replacement.
+func (s *Service) refetch(ctx context.Context, entry *storage.Entry, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
 	// Remove from validation tracking
 	s.validated.Delete(link.DownloadLink)
 
@@ -609,9 +659,19 @@ func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry
 
 	_ = client.DeleteLink(link) // This might fail, doesnt matter
 
-	fresh, err := s.fetchLink(ctx, entry, link.Filename, attempt)
+	return s.fetchLink(ctx, entry, link.Filename, attempt)
+}
+
+// invalidateAndRefetch replaces a link, dealing again a bounded number of
+// times when the replacement points at a cooling CDN host.
+func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
+	fresh, err := s.refetch(ctx, entry, link, attempt)
 	if err != nil {
 		return fresh, err
+	}
+	client, err := s.getClient(link.Debrid)
+	if err != nil {
+		return emptyDownloadLink, err
 	}
 	// A freshly dealt link can still land on a cooling CDN host; discard a
 	// bounded number of them before falling back to the last one dealt.
