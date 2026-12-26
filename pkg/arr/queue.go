@@ -226,8 +226,8 @@ func queueDownloadKey(item QueueSchema) string {
 }
 
 // readyToBlocklist reports whether a problem has lasted long enough to act on.
-// Where a new import may help, it is tried once, and a submitted import gets
-// the same time again to finish.
+// A submitted import gets another grace period to finish. An inconclusive
+// attempt gets another grace period before the next attempt.
 func (s *Service) readyToBlocklist(ctx context.Context, name string, problem *queueProblem) bool {
 	if problem.failed() {
 		return true
@@ -249,13 +249,17 @@ func (s *Service) readyToBlocklist(ctx context.Context, name string, problem *qu
 	}
 
 	err := s.ManualImport(ctx, name, problem.downloadID)
+	nothingToImport := errors.Is(err, ErrNothingToImport)
 	s.importMu.Lock()
-	s.setBlocklistWait(key, blocklistWait{since: time.Now(), retried: true})
+	s.setBlocklistWait(key, blocklistWait{since: time.Now(), retried: err == nil || nothingToImport})
 	s.importMu.Unlock()
+	if nothingToImport {
+		return true
+	}
 	if err != nil {
 		s.logger.Debug().Err(err).Str("arr", name).Str("release", problem.title).
-			Msg("Queue cleanup: import retry not possible")
-		return true
+			Msg("Queue cleanup: deferring blocklist after import retry error")
+		return false
 	}
 	s.logger.Info().Str("arr", name).Str("release", problem.title).
 		Dur("wait", blocklistGrace).Msg("Queue cleanup: retried the import before blocklisting")

@@ -99,11 +99,12 @@ func TestCleanupQueueBacksOffWhenNothingIsImportable(t *testing.T) {
 
 // blocklistArr is a fake Sonarr with one queued download.
 type blocklistArr struct {
-	queue      atomic.Value // string: the queue's records
-	candidates string
-	removed    atomic.Int64
-	imports    atomic.Int64
-	lastQuery  atomic.Value
+	queue        atomic.Value // string: the queue's records
+	candidates   string
+	removed      atomic.Int64
+	imports      atomic.Int64
+	lastQuery    atomic.Value
+	lookupStatus atomic.Int64
 }
 
 func newBlocklistArr(t *testing.T, records, candidates string) (*blocklistArr, *Service) {
@@ -117,6 +118,10 @@ func newBlocklistArr(t *testing.T, records, candidates string) (*blocklistArr, *
 			total := strings.Count(records, `"downloadId"`)
 			_, _ = fmt.Fprintf(w, `{"totalRecords":%d,"records":[%s]}`, total, records)
 		case "GET /api/v3/manualimport":
+			if status := fake.lookupStatus.Load(); status != 0 {
+				w.WriteHeader(int(status))
+				return
+			}
 			_, _ = fmt.Fprint(w, fake.candidates)
 		case "POST /api/v3/command":
 			fake.imports.Add(1)
@@ -198,6 +203,25 @@ func TestCleanupQueueBlocklistsAfterGraceWhenNothingIsImportable(t *testing.T) {
 	cleanup(t, s)
 	if fake.removed.Load() != 1 || fake.imports.Load() != 0 {
 		t.Fatalf("removed %d, imports %d, want 1 and 0", fake.removed.Load(), fake.imports.Load())
+	}
+}
+
+func TestCleanupQueueKeepsDownloadOnLookupFailure(t *testing.T) {
+	fake, s := newBlocklistArr(t, queueRecord(1, "completed", "No files found are eligible for import in /downloads/Pack"), "[]")
+	fake.lookupStatus.Store(http.StatusServiceUnavailable)
+	cleanup(t, s)
+	expireWait(t, s)
+	cleanup(t, s)
+	cleanup(t, s)
+	if got := fake.removed.Load(); got != 0 {
+		t.Fatalf("DELETE requests after lookup failure = %d, want 0", got)
+	}
+
+	fake.lookupStatus.Store(0)
+	expireWait(t, s)
+	cleanup(t, s)
+	if got := fake.removed.Load(); got != 1 {
+		t.Fatalf("DELETE requests after successful empty lookup = %d, want 1", got)
 	}
 }
 
