@@ -2,6 +2,11 @@
 
 What changed in each Liteflix release of Decypharr, newest first. How to release is in [README.md](README.md).
 
+## 1.3
+
+- Queue cleanup now waits 15 minutes before blocklisting a download with an import problem. If the files may be usable, Decypharr retries the import and gives it another 15 minutes to finish. Failed downloads are still removed immediately. (#68)
+- If Arr returns an error while Decypharr looks up files or requests an import, the download stays queued for another 15 minutes. If Arr confirms there are no files to import, cleanup can still remove it. (#68)
+
 ## 1.2
 
 - A new file that TorBox briefly couldn't find works again within about five minutes. Before, it could stay unreadable for about three hours. (#66)
