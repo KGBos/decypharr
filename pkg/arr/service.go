@@ -33,6 +33,10 @@ type Service struct {
 	// a manual import again after one found nothing to submit.
 	importMu      sync.Mutex
 	importBackoff map[string]time.Time
+
+	// blocklistWaits holds, per Arr and download, how long queue cleanup has
+	// seen a problem it would blocklist. Guarded by importMu.
+	blocklistWaits map[string]blocklistWait
 }
 
 func New() *Service {

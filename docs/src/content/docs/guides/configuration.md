@@ -513,6 +513,11 @@ Rules are evaluated top-to-bottom, **first match wins**. Built-in catalog rules 
 `id`) always run before custom rules (those with a `match`), and unmatched warnings/errors are
 left untouched. Changes apply on the next cleanup cycle — **no restart required**.
 
+Blocklisting waits until the problem has lasted 15 minutes, because a file on a newly added
+download can be unreadable for a few minutes. For `no_eligible_files`, `episodes_missing` and
+`file_empty` the import is then tried once more, with another 15 minutes to finish. Downloads
+reported as failed are blocklisted right away. Each removal is logged with the rule behind it.
+
 ### Built-in catalog rules
 
 | `id`                 | Triggered by                                            | Default action       |
