@@ -109,7 +109,7 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		return fmt.Errorf("manual import lookup: %w", err)
 	}
 	if len(candidates) == 0 {
-		return fmt.Errorf("manual import: no files found for download %q", downloadID)
+		return fmt.Errorf("manual import: no files found for download %q: %w", downloadID, ErrNothingToImport)
 	}
 
 	files := make([]ManualImportFile, 0, len(candidates))
