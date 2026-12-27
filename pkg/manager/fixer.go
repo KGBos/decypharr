@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
+	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -20,9 +22,71 @@ type Fixer struct {
 
 	// Track re-insertion attempts and failures
 	failedToReinsert   *xsync.Map[string, struct{}]      // infohash:debrid -> failed completely
+	readds             *xsync.Map[string, readd]         // infohash:debrid -> recent re-insertions
 	inFlightRepairs    *xsync.Map[string, *FixerRequest] // infohash -> repair request
 	providerOrder      []string                          // Order of providers to try (from config)
 	maxReinsertRetries int
+}
+
+const (
+	// readdWait is how long after a re-insertion the same torrent may be
+	// submitted to the same debrid again. It doubles with every submission up
+	// to readdWaitMax, because each one can count against the create limit.
+	readdWait    = 5 * time.Minute
+	readdWaitMax = 6 * time.Hour
+	// readdCheckWait spaces lookups of a torrent the debrid accepted but does
+	// not report as ready yet.
+	readdCheckWait = 30 * time.Second
+	// readdForget is how long after its last submission a torrent starts over.
+	readdForget = 24 * time.Hour
+)
+
+// errReaddDeferred means a re-insertion has no outcome yet. It says nothing
+// about the torrent, so the entry must not be marked bad.
+var errReaddDeferred = errors.New("re-insertion deferred")
+
+// readd is what the fixer remembers about re-inserting one torrent on one debrid.
+type readd struct {
+	pending     *types.Torrent // accepted, but its status is not known yet
+	submissions int
+	submittedAt time.Time
+	checkedAt   time.Time
+}
+
+// wait returns how long to leave the debrid alone about this torrent.
+func (r readd) wait() time.Duration {
+	if r.pending != nil {
+		return time.Until(r.checkedAt.Add(readdCheckWait))
+	}
+	if r.submissions == 0 {
+		return 0
+	}
+	// The shift is capped so it cannot overflow.
+	spacing := min(readdWait<<min(r.submissions-1, 10), readdWaitMax)
+	return time.Until(r.submittedAt.Add(spacing))
+}
+
+func reinsertKey(infohash, debrid string) string {
+	return infohash + ":" + debrid
+}
+
+// recordSubmission counts a re-insertion before it is sent, so one whose
+// response is lost counts too.
+func (f *Fixer) recordSubmission(key string) {
+	f.readds.Range(func(other string, state readd) bool {
+		if time.Since(state.submittedAt) >= readdForget {
+			f.readds.Delete(other)
+		}
+		return true
+	})
+	state, _ := f.readds.Load(key)
+	f.readds.Store(key, readd{submissions: state.submissions + 1, submittedAt: time.Now()})
+}
+
+func (f *Fixer) setPending(key string, torrent *types.Torrent) {
+	state, _ := f.readds.Load(key)
+	state.pending, state.checkedAt = torrent, time.Now()
+	f.readds.Store(key, state)
 }
 
 // FixerRequest tracks an ongoing repair operation
@@ -56,6 +120,7 @@ func NewFixer(manager *Manager) *Fixer {
 	return &Fixer{
 		manager:            manager,
 		failedToReinsert:   xsync.NewMap[string, struct{}](),
+		readds:             xsync.NewMap[string, readd](),
 		inFlightRepairs:    xsync.NewMap[string, *FixerRequest](),
 		providerOrder:      debridOrder,
 		maxReinsertRetries: 2, // retry each debrid up to 2 times
@@ -72,6 +137,9 @@ func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error
 		return err
 	}
 	if !result.Success {
+		if result.Error != nil {
+			return result.Error
+		}
 		return errors.New("failed to re-insert torrent")
 	}
 	return nil
@@ -83,6 +151,8 @@ func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error
 // 2. If fails, cascade through other debrids in config order
 // 3. Skip debrids where torrent already exists (unless they're also broken)
 // 4. Mark as completely failed if all debrids fail
+// A debrid that gave no verdict about the torrent (not listed yet, 5xx, 429) is
+// deferred instead: a later call tries it again, spaced out by readd.wait.
 func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurrent bool) (*FixResult, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("entry is nil")
@@ -119,12 +189,16 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 	// Build debrid attempt order: current debrid first, then others in config order
 	attemptOrder := f.buildAttemptOrder(entry, skipCurrent)
 
-	var lastErr error
+	var lastErr, deferredErr error
 	totalAttempts := 0
 
 	for _, debridName := range attemptOrder {
 		// Check if entry has been marked as failed to re-insert
 		if f.IsFailedToReinsert(entry.InfoHash, debridName) {
+			continue
+		}
+		if state, _ := f.readds.Load(reinsertKey(entry.InfoHash, debridName)); state.wait() > 0 {
+			deferredErr = fmt.Errorf("%w: %s on %s, next try in %s", errReaddDeferred, entry.Name, debridName, state.wait().Round(time.Second))
 			continue
 		}
 
@@ -172,9 +246,25 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 			return result, nil
 		}
 
+		if errors.Is(err, errReaddDeferred) {
+			f.manager.logger.Warn().
+				Err(err).
+				Str("debrid", debridName).
+				Str("infohash", entry.InfoHash).
+				Msg("Re-insertion has no outcome yet; trying again later")
+			deferredErr = err
+			continue
+		}
+
 		lastErr = err
 		// Add failed state for this debrid
-		f.failedToReinsert.Store(fmt.Sprintf("%s:%s", entry.InfoHash, debridName), struct{}{})
+		f.failedToReinsert.Store(reinsertKey(entry.InfoHash, debridName), struct{}{})
+	}
+
+	if deferredErr != nil {
+		result := &FixResult{Success: false, Error: deferredErr, AttemptsCount: totalAttempts}
+		req.result = result
+		return result, deferredErr
 	}
 
 	// All debrids failed - mark as completely failed
@@ -245,52 +335,37 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 		oldID = source.ID
 	}
 
-	// Construct magnet
-	magnet, err := utils.GetMagnetInfo(entry.Magnet, config.Get().AlwaysRmTrackerUrls)
+	key := reinsertKey(entry.InfoHash, debridName)
+	newDebridTorrent, err := f.submit(client, entry, key)
 	if err != nil {
-		magnet = utils.ConstructMagnet(entry.InfoHash, entry.Name)
-	}
-
-	if magnet == nil {
-		return false, fmt.Errorf("failed to construct magnet for entry %s", entry.Name)
-	}
-	if magnet.Link == "" {
-		return false, fmt.Errorf("failed to construct magnet for entry %s", entry.Name)
-	}
-
-	// Submit to debrid
-	newDebridTorrent := &types.Torrent{
-		Name:             entry.Name,
-		Magnet:           magnet,
-		InfoHash:         entry.InfoHash,
-		Size:             entry.Size,
-		Files:            make(map[string]types.File),
-		DownloadUncached: false,
-	}
-
-	newDebridTorrent, err = client.SubmitMagnet(newDebridTorrent)
-	if err != nil {
-		return false, fmt.Errorf("failed to submit magnet: %w", err)
-	}
-
-	if newDebridTorrent == nil || newDebridTorrent.Id == "" {
-		return false, fmt.Errorf("failed to submit magnet: empty entry")
+		return false, err
 	}
 
 	// Check status
 	newDebridTorrent.DownloadUncached = false
+	accepted := newDebridTorrent
 	newDebridTorrent, err = client.CheckStatus(newDebridTorrent)
 	if errors.Is(err, customerror.TorrentNotCachedError) {
 		f.manager.hearsay.ReportAdd(client.Config().Provider, entry.InfoHash, false)
 	}
 	if err != nil {
-		// Delete the failed entry. A failed status check says nothing about
-		// the torrent, and the next sync adopts a copy that stays.
-		if customerror.IsTerminalTorrentError(err) && newDebridTorrent != nil && newDebridTorrent.Id != "" {
-			_ = client.DeleteTorrent(newDebridTorrent.Id)
+		if customerror.IsTerminalTorrentError(err) {
+			// Delete the failed entry.
+			f.setPending(key, nil)
+			_ = client.DeleteTorrent(accepted.Id)
+			return false, fmt.Errorf("failed to check status: %w", err)
 		}
-		return false, fmt.Errorf("failed to check status: %w", err)
+		// A failed status check says nothing about the torrent. Look the same
+		// copy up again later instead of creating another one, unless the
+		// debrid no longer has it.
+		if errors.Is(err, customerror.TorrentNotFoundError) {
+			f.setPending(key, nil)
+		} else {
+			f.setPending(key, accepted)
+		}
+		return false, fmt.Errorf("%w: failed to check status: %w", errReaddDeferred, err)
 	}
+	f.setPending(key, nil)
 	f.manager.hearsay.ReportAdd(client.Config().Provider, entry.InfoHash, newDebridTorrent.Status == types.TorrentStatusDownloaded)
 
 	// Verify files have links
@@ -354,6 +429,42 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 	return true, nil
 }
 
+// submit sends the entry's magnet to the debrid, or returns the copy an earlier
+// re-insertion left pending there.
+func (f *Fixer) submit(client debrid.Client, entry *storage.Entry, key string) (*types.Torrent, error) {
+	if state, _ := f.readds.Load(key); state.pending != nil {
+		return state.pending, nil
+	}
+
+	magnet, err := utils.GetMagnetInfo(entry.Magnet, config.Get().AlwaysRmTrackerUrls)
+	if err != nil {
+		magnet = utils.ConstructMagnet(entry.InfoHash, entry.Name)
+	}
+	if magnet == nil || magnet.Link == "" {
+		return nil, fmt.Errorf("failed to construct magnet for entry %s", entry.Name)
+	}
+
+	f.recordSubmission(key)
+	torrent, err := client.SubmitMagnet(&types.Torrent{
+		Name:             entry.Name,
+		Magnet:           magnet,
+		InfoHash:         entry.InfoHash,
+		Size:             entry.Size,
+		Files:            make(map[string]types.File),
+		DownloadUncached: false,
+	})
+	if err != nil {
+		if customerror.IsTerminalTorrentError(err) {
+			return nil, fmt.Errorf("failed to submit magnet: %w", err)
+		}
+		return nil, fmt.Errorf("%w: failed to submit magnet: %w", errReaddDeferred, err)
+	}
+	if torrent == nil || torrent.Id == "" {
+		return nil, errors.New("failed to submit magnet: empty entry")
+	}
+	return torrent, nil
+}
+
 // buildAttemptOrder creates the order of debrids to attempt re-insertion
 // Priority: current active debrid first, then others in config order
 // If skipCurrent is true, current active debrid is skipped
@@ -373,11 +484,17 @@ func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skipCurrent bool) []st
 
 // IsFailedToReinsert checks if a torrent has been marked as failed to re-insert
 func (f *Fixer) IsFailedToReinsert(infohash, debrid string) bool {
-	_, failed := f.failedToReinsert.Load(fmt.Sprintf("%s:%s", infohash, debrid))
+	_, failed := f.failedToReinsert.Load(reinsertKey(infohash, debrid))
 	return failed
 }
 
-// ResetFailureState manually resets the failure state for a torrent
+// ResetFailureState resets the failure state for a torrent on every debrid
 func (f *Fixer) ResetFailureState(infohash string) {
 	f.failedToReinsert.Delete(infohash)
+	f.failedToReinsert.Range(func(key string, _ struct{}) bool {
+		if strings.HasPrefix(key, reinsertKey(infohash, "")) {
+			f.failedToReinsert.Delete(key)
+		}
+		return true
+	})
 }
