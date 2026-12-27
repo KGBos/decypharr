@@ -2,6 +2,11 @@
 
 What changed in each Liteflix release of Decypharr, newest first. How to release is in [README.md](README.md).
 
+## 1.4
+
+- A new download that TorBox doesn't list yet is no longer treated as lost. Decypharr checks again instead of giving up on it within seconds. (#70)
+- Adding a lost download to TorBox again is retried later when TorBox answers with an error, at most once every 5 minutes and then less and less often. (#70)
+
 ## 1.3
 
 - Queue cleanup now waits 15 minutes before blocklisting a download with an import problem. If the files may be usable, Decypharr retries the import and gives it another 15 minutes to finish. Failed downloads are still removed immediately. (#68)
