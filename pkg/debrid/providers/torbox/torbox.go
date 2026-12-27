@@ -1066,8 +1066,15 @@ func (tb *Torbox) UpdateTorrent(t *types.Torrent) error {
 	return err
 }
 
-// recordCreate notes that TorBox just accepted torrentID.
+// recordCreate notes that TorBox just accepted torrentID. TorBox can hand out
+// the ID it used before, so older presence verdicts for it no longer count.
 func (tb *Torbox) recordCreate(torrentID string) {
+	tb.downloadPresentMu.Lock()
+	delete(tb.downloadPresent, torrentID)
+	delete(tb.downloadPresentConfirmed, torrentID)
+	delete(tb.downloadMissing, torrentID)
+	tb.downloadPresentMu.Unlock()
+
 	tb.recentCreatesMu.Lock()
 	defer tb.recentCreatesMu.Unlock()
 	if tb.recentCreates == nil {
@@ -1088,6 +1095,10 @@ func (tb *Torbox) recentlyCreated(torrentID string) bool {
 	defer tb.recentCreatesMu.Unlock()
 	createdAt, ok := tb.recentCreates[torrentID]
 	return ok && time.Since(createdAt) < createSettleTime
+}
+
+func notListedYet(torrentID string) error {
+	return fmt.Errorf("torbox does not list torrent %s yet after accepting it", torrentID)
 }
 
 func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torrent) (*torboxInfo, error) {
@@ -1116,7 +1127,7 @@ func (tb *Torbox) updateTorrentWithClient(client *request.Client, t *types.Torre
 		if settling {
 			// Not proof yet: a failed check keeps the torrent queued, and the
 			// next tick polls it again.
-			return nil, fmt.Errorf("torbox does not list torrent %s yet after accepting it", t.Id)
+			return nil, notListedYet(t.Id)
 		}
 		return nil, customerror.TorrentNotFoundError
 	}
@@ -1356,12 +1367,19 @@ func (tb *Torbox) GetDownloadLinkForPlayback(ctx context.Context, id string, fil
 	// link service repairs the torrent on HosterUnavailableError and
 	// retries with dl.Filename, so dropping it would fail the original
 	// read as file_not_found even after a successful repair.
-	if tb.knownMissingDownload(id) {
+	// Right after a create, "missing" is not proof: TorBox may not list the
+	// torrent yet. The read fails without a repair, and a later one asks again.
+	settling := tb.recentlyCreated(id)
+	if !settling && tb.knownMissingDownload(id) {
 		_ = tb.DeleteLink(dl)
 		return types.DownloadLink{Filename: dl.Filename}, customerror.HosterUnavailableError
 	}
 	if tb.hasPresentCache() && !tb.knownPresentDownload(id) {
 		if present, confirmErr := tb.confirmDownloadPresentOnce(ctx, id); confirmErr == nil {
+			if !present && settling {
+				_ = tb.DeleteLink(dl)
+				return types.DownloadLink{}, notListedYet(id)
+			}
 			tb.recordDownloadPresence(id, present)
 			if !present {
 				_ = tb.DeleteLink(dl)
@@ -1631,9 +1649,13 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 		return customerror.HosterUnavailableError
 	}
 	tb.downloadPresentMu.Unlock()
+	settling := tb.recentlyCreated(torrentID)
 	present, err := tb.confirmDownloadPresent(ctx, torrentID)
 	if err != nil {
 		return err
+	}
+	if !present && settling {
+		return notListedYet(torrentID)
 	}
 	tb.downloadPresentMu.Lock()
 	defer tb.downloadPresentMu.Unlock()
